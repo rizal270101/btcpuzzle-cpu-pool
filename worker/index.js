@@ -25,7 +25,31 @@ export const RANGE_SIZE_EXP = 40;
 export const PROOF_COUNT = 6;
 export const CLAIM_EXPIRY_DAYS = 14;
 export const MAX_ACTIVE_CLAIMS = 3;
-export const OPERATOR_SHARE_PERCENT = 50;
+export const OPERATOR_SHARE_PERCENT = 30; // 30% operator / 70% kontributor (keputusan Hai 30 Des 2026)
+// Daftar sidik jari client resmi: versi -> { client_sha256, binary: nama->sha256 }.
+// Klaim + heartbeat WAJIB melaporkan sidik jari yang ada di sini; yang tidak
+// dikenal ditolak (403) sehingga client hasil utak-atik tidak mendapat range.
+// Catatan jujur: ini lapisan deteksi, bukan bukti mutlak — client yang diubah
+// bisa berbohong soal sidik jarinya; penutupnya aturan blokir akun+token+IP.
+// Rilis baru: tambahkan entri versi baru di sini SEBELUM menyebar zip-nya.
+export const OFFICIAL_CLIENTS = {
+  "1.3": {
+    client_sha256: "ea5fd89f13292cfa41d0a03d40efd90df6fbe269dbc8f505d8f5333a530eff22",
+    binary: {
+      "cscan-x86_64": "126b28ac4cfa32c73980be895687b11e8db50961dcbcea858ad13574c7310324",
+      "cscan-x86_64-avx512": "7b838bd203e709d4e2b1c6010ac9bf2e31b053c872ed0cde3d0615acbfdd0332",
+      "cscan-x86_64-avx512-noifma": "c4b5b025d8c76ccd5f37b913ecbd84dba937cbd5ce946b7a60413b62b890c4da",
+      "python-fallback": "ea5fd89f13292cfa41d0a03d40efd90df6fbe269dbc8f505d8f5333a530eff22",
+    },
+  },
+};
+export function officialClientOk(body) {
+  const rel = OFFICIAL_CLIENTS[String((body && body.client_version) || "")];
+  if (!rel) return false;
+  if (String(body.client_sha256 || "").toLowerCase() !== rel.client_sha256) return false;
+  const want = rel.binary[String(body.binary_name || "")];
+  return !!want && String(body.binary_sha256 || "").toLowerCase() === want;
+}
 const TOTAL_CHUNKS = 1 << (70 - RANGE_SIZE_EXP); // 2^30 range
 const KEYS_PER_RANGE = 2 ** RANGE_SIZE_EXP;
 
@@ -633,6 +657,10 @@ export async function handleRequest(request, env, storeOverride) {
       return json({ error: "Terlalu banyak permintaan, coba lagi sebentar" }, 429);
     }
     const body = await request.json().catch(() => ({}));
+    // Sidik jari client resmi wajib untuk klaim + heartbeat.
+    if ((path === "/api/claim" || path === "/api/heartbeat") && !officialClientOk(body)) {
+      return json({ error: "Client tidak dikenal: pakai client resmi terbaru dari website (sidik jari binary tidak cocok)" }, 403);
+    }
     if (path === "/api/claim") return json({ ok: true, claim: await claimRange(store, auth, now) });
     if (path === "/api/submit") return json({ ok: true, ...(await submitProof(store, auth, body, now)) });
     if (path === "/api/heartbeat") {
