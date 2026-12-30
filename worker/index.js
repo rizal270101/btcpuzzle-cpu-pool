@@ -7,8 +7,9 @@
 // publik client (claim/submit/heartbeat/stats/found).
 //
 // Aturan terkunci yang dijaga di sini:
-// - range scan RAHASIA: publik hanya statistik agregat, range hex hanya
-//   dikirim ke worker pengklaim;
+// - range scan RAHASIA: publik hanya statistik agregat + awalan 3 digit
+//   hex klaim aktif/selesai (mis. 0x401…, ember 2^60 key, range utuh
+//   tidak terbuka); range hex utuh hanya dikirim ke worker pengklaim;
 // - proof-of-work 6 proof key acak (CSPRNG) di dalam range + bukti
 //   SHA256(nonce || proof key terurut), terikat klaim (anti-replay);
 // - kontribusi dikredit per key terverifikasi (2^40 per range selesai);
@@ -549,6 +550,10 @@ export function createMemoryStore() {
         ranges_completed: [...claims.values()].filter((c) => c.status === "completed" && !isBrowserChunk(c.chunk_idx)).length,
         browser_ranges_completed: [...claims.values()].filter((c) => c.status === "completed" && isBrowserChunk(c.chunk_idx)).length,
         keys_verified: keys,
+        claim_prefixes: claimPrefixes([...claims.values()]
+          .filter((c) => c.status === "completed" ||
+            (c.status === "active" && c.expires_at > now))
+          .sort((a, b) => b.id - a.id)),
         workers_online: online.length,
         pool_speed: online.reduce((s, t) => s + t.reported_speed, 0),
         accounts: accs.length,
@@ -761,8 +766,12 @@ export function createD1Store(db) {
       const accounts = (await one("SELECT COUNT(*) AS n FROM accounts")).n;
       const topRows = keys > 0 ? await all(`SELECT btc_address,contribution_keys,ranges_completed,is_operator
         FROM accounts WHERE contribution_keys>0 ORDER BY contribution_keys DESC LIMIT 20`) : [];
+      const claimRows = await all(`SELECT chunk_idx,status FROM claims
+        WHERE status='completed' OR (status='active' AND expires_at>?)
+        ORDER BY id DESC LIMIT 48`, now);
       return { ranges_completed: ranges, browser_ranges_completed: browserRanges,
-        keys_verified: keys, workers_online: online.n,
+        keys_verified: keys, claim_prefixes: claimPrefixes(claimRows),
+        workers_online: online.n,
         pool_speed: online.speed, accounts,
         top: topRows.map((a) => ({ address: maskAddress(a.btc_address), operator: !!a.is_operator,
           ranges_completed: a.ranges_completed,
@@ -784,6 +793,26 @@ export function createD1Store(db) {
 }
 
 // ---------- logika pool ----------
+// Awalan publik klaim: 3 digit hex pertama awal range (mis. 0x401…).
+// Itu ember selebar 2^60 key dari rentang 2^70 — membuktikan klaim
+// nyata tersebar acak (401/501/601/701…) tanpa membuka range utuh
+// worker (2^40) apalagi posisi scan di dalamnya.
+export function claimPrefix(chunkIdx) {
+  return "0x" + chunkStart(chunkIdx).toString(16).padStart(18, "0").slice(0, 3) + "…";
+}
+export function claimPrefixes(rows) {
+  const seen = new Set(), out = [];
+  for (const c of rows) {
+    const item = { prefix: claimPrefix(c.chunk_idx),
+      status: c.status === "completed" ? "completed" : "active",
+      browser: isBrowserChunk(c.chunk_idx) };
+    const key = item.prefix + "|" + item.status + "|" + item.browser;
+    if (seen.has(key)) continue;
+    seen.add(key); out.push(item);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
 export function chunkStart(chunkIdx) {
   if (isBrowserChunk(chunkIdx)) {
     const mini = BigInt(chunkIdx) - BigInt(BROWSER_CHUNK_OFFSET);
@@ -955,6 +984,7 @@ async function publicStats(store, now) {
     browser_ranges_completed: s.browser_ranges_completed || 0,
     range_size_keys: KEYS_PER_RANGE, browser_range_size_keys: BROWSER_KEYS_PER_RANGE,
     keys_verified: s.keys_verified,
+    claim_prefixes: s.claim_prefixes || [],
     percent_swept: s.keys_verified / 2 ** 70 * 100,
     workers_online: s.workers_online,
     pool_speed_keys_per_sec: s.pool_speed, accounts: s.accounts,
