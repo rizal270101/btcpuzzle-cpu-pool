@@ -54,6 +54,16 @@ export const claimRangeExp = (chunkIdx) => isBrowserChunk(chunkIdx) ? BROWSER_RA
 // bisa berbohong soal sidik jarinya; penutupnya aturan blokir akun+token+IP.
 // Rilis baru: tambahkan entri versi baru di sini SEBELUM menyebar zip-nya.
 export const OFFICIAL_CLIENTS = {
+  "1.4": {
+    client_sha256: "556142585f8e520202ac8ebb68bfd63bc2f43f6f350dcafd0d4317812c37565a",
+    binary: {
+      "cscan-x86_64": "126b28ac4cfa32c73980be895687b11e8db50961dcbcea858ad13574c7310324",
+      "cscan-x86_64-avx512": "7b838bd203e709d4e2b1c6010ac9bf2e31b053c872ed0cde3d0615acbfdd0332",
+      "cscan-x86_64-avx512-noifma": "c4b5b025d8c76ccd5f37b913ecbd84dba937cbd5ce946b7a60413b62b890c4da",
+      "cscan-aarch64": "2b535f916124567ac59f281d6a5e1613dd5e9d41c33d98d514865157fcb78539",
+      "python-fallback": "556142585f8e520202ac8ebb68bfd63bc2f43f6f350dcafd0d4317812c37565a",
+    },
+  },
   "1.3": {
     client_sha256: "ea5fd89f13292cfa41d0a03d40efd90df6fbe269dbc8f505d8f5333a530eff22",
     binary: {
@@ -69,6 +79,13 @@ export const OFFICIAL_CLIENTS = {
   // assets/browser-worker.js, browser-gpu = file utama yang sama
   // (shader WGSL ada di dalamnya). Deploy Worker + kedua aset bersamaan;
   // ubah aset = perbarui hash di sini dulu.
+  "web-1.6": {
+    client_sha256: "0e862e74e5978911a05e811d83afc1e1d954515bf3430c701f0a2c49f8b202bb",
+    binary: {
+      "browser-js": "03f1922aff278bca048dd2992c0688e065aea2ef58a4c2ed52a792178dd796bd",
+      "browser-gpu": "0e862e74e5978911a05e811d83afc1e1d954515bf3430c701f0a2c49f8b202bb",
+    },
+  },
   "web-1.5": {
     client_sha256: "e642df79ea3378bdc98747e6274347ea9c6f837b252bd697844c1bae9c46b999",
     binary: {
@@ -533,9 +550,10 @@ export function createMemoryStore() {
       a.contribution_keys += keysCredited; a.ranges_completed += rangesIncrement;
       return true;
     },
-    async heartbeat(tokenId, speed, now) {
+    async heartbeat(tokenId, speed, now, keySamples = []) {
       const t = tokens.get(tokenId);
-      if (t) { t.last_seen_at = now; t.reported_speed = Math.max(0, speed | 0); }
+      if (t) { t.last_seen_at = now; t.reported_speed = Math.max(0, speed | 0);
+        if (keySamples.length) t.key_samples = keySamples; }
     },
     async insertFound(accountId, claimId, ciphertext, now) {
       const r = { id: nextFound++, account_id: accountId, claim_id: claimId, ciphertext, created_at: now };
@@ -554,6 +572,8 @@ export function createMemoryStore() {
           .filter((c) => c.status === "completed" ||
             (c.status === "active" && c.expires_at > now))
           .sort((a, b) => b.id - a.id)),
+        key_samples: aggregateKeySamples([...tokens.values()]
+          .filter((t) => !t.revoked), now),
         workers_online: online.length,
         pool_speed: online.reduce((s, t) => s + t.reported_speed, 0),
         accounts: accs.length,
@@ -592,6 +612,17 @@ async function ensureProofTargetsColumn(db) {
     if (!/duplicate column|already exists/i.test(String(e && e.message))) throw e;
   }
   d1ProofTargetsMigratedFor = db;
+}
+let d1KeySamplesMigratedFor = null;
+async function ensureKeySamplesColumn(db) {
+  // Migrasi mandiri: D1 produksi lama belum punya kolom sampel key.
+  if (d1KeySamplesMigratedFor === db) return;
+  try {
+    await db.prepare("ALTER TABLE worker_tokens ADD COLUMN last_key_samples TEXT").run();
+  } catch (e) {
+    if (!/duplicate column|already exists/i.test(String(e && e.message))) throw e;
+  }
+  d1KeySamplesMigratedFor = db;
 }
 export function createD1Store(db) {
   const one = async (sql, ...bind) => db.prepare(sql).bind(...bind).first();
@@ -745,9 +776,16 @@ export function createD1Store(db) {
       ]);
       return res[0].meta.changes === 1;
     },
-    async heartbeat(tokenId, speed, now) {
-      await run("UPDATE worker_tokens SET last_seen_at=?,reported_speed=? WHERE id=?",
-        now, Math.max(0, speed | 0), tokenId);
+    async heartbeat(tokenId, speed, now, keySamples = []) {
+      await ensureKeySamplesColumn(db);
+      if (keySamples.length) {
+        await run(`UPDATE worker_tokens SET last_seen_at=?,reported_speed=?,
+          last_key_samples=? WHERE id=?`,
+          now, Math.max(0, speed | 0), JSON.stringify(keySamples), tokenId);
+      } else {
+        await run("UPDATE worker_tokens SET last_seen_at=?,reported_speed=? WHERE id=?",
+          now, Math.max(0, speed | 0), tokenId);
+      }
     },
     async insertFound(accountId, claimId, ciphertext, now) {
       const r = await run("INSERT INTO found_reports(account_id,claim_id,ciphertext,created_at) VALUES(?,?,?,?)",
@@ -769,8 +807,14 @@ export function createD1Store(db) {
       const claimRows = await all(`SELECT chunk_idx,status FROM claims
         WHERE status='completed' OR (status='active' AND expires_at>?)
         ORDER BY id DESC LIMIT 48`, now);
+      await ensureKeySamplesColumn(db);
+      const sampleRows = await all(`SELECT last_key_samples,last_seen_at
+        FROM worker_tokens WHERE revoked=0 AND last_seen_at>=?
+        AND last_key_samples IS NOT NULL ORDER BY last_seen_at DESC LIMIT 50`,
+        now - 900);
       return { ranges_completed: ranges, browser_ranges_completed: browserRanges,
         keys_verified: keys, claim_prefixes: claimPrefixes(claimRows),
+        key_samples: aggregateKeySamples(sampleRows, now),
         workers_online: online.n,
         pool_speed: online.speed, accounts,
         top: topRows.map((a) => ({ address: maskAddress(a.btc_address), operator: !!a.is_operator,
@@ -809,6 +853,50 @@ export function claimPrefixes(rows) {
     const key = item.prefix + "|" + item.status + "|" + item.browser;
     if (seen.has(key)) continue;
     seen.add(key); out.push(item);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+// Sampel key asli yang baru discan worker, dikirim menumpang heartbeat
+// yang sudah ada (tanpa request baru). HANYA bentuk terpotong
+// 0x401…a91f yang diterima server: key utuh / range utuh ditolak
+// (dibuang), jadi posisi persis di dalam range worker tidak terbuka.
+// Awalan 3 digit = ember 2^60 key; ekor 4 digit membuktikan key nyata
+// yang baru dilewati scanner, bukan karangan terminal.
+export const KEY_SAMPLE_RE = /^0x[4-7][0-9a-f]{2}\u2026[0-9a-f]{4}$/;
+export function sanitizeKeySamples(input, browser, now) {
+  if (!Array.isArray(input)) return [];
+  const seen = new Set(), out = [];
+  for (const raw of input) {
+    const key = String(raw || "").trim().toLowerCase();
+    if (!KEY_SAMPLE_RE.test(key) || seen.has(key)) continue;
+    seen.add(key);
+    out.push({ key, browser: !!browser, at: now });
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+export function aggregateKeySamples(rows, now) {
+  const items = [];
+  for (const r of rows || []) {
+    if (!r || !(r.last_seen_at >= now - 900)) continue;
+    let list = r.key_samples;
+    if (!list && r.last_key_samples) {
+      try { list = JSON.parse(r.last_key_samples); } catch { list = null; }
+    }
+    if (!Array.isArray(list)) continue;
+    for (const it of list) {
+      if (it && KEY_SAMPLE_RE.test(String(it.key || ""))) {
+        items.push({ key: it.key, browser: !!it.browser,
+          at: Number(it.at || r.last_seen_at) });
+      }
+    }
+  }
+  items.sort((a, b) => b.at - a.at);
+  const seen = new Set(), out = [];
+  for (const it of items) {
+    if (seen.has(it.key)) continue;
+    seen.add(it.key); out.push(it);
     if (out.length >= 12) break;
   }
   return out;
@@ -985,6 +1073,7 @@ async function publicStats(store, now) {
     range_size_keys: KEYS_PER_RANGE, browser_range_size_keys: BROWSER_KEYS_PER_RANGE,
     keys_verified: s.keys_verified,
     claim_prefixes: s.claim_prefixes || [],
+    key_samples: s.key_samples || [],
     percent_swept: s.keys_verified / 2 ** 70 * 100,
     workers_online: s.workers_online,
     pool_speed_keys_per_sec: s.pool_speed, accounts: s.accounts,
@@ -1165,7 +1254,8 @@ async function handleInner(request, env, storeOverride, ctx) {
                       history: await store.accountHistory(address, now) });
       }
       if (path === "/api/browser/heartbeat") {
-        await store.heartbeat(auth.token_id, Number(body.speed || 0), now);
+        await store.heartbeat(auth.token_id, Number(body.speed || 0), now,
+          sanitizeKeySamples(body.key_samples, true, now));
         return json({ ok: true });
       }
       if (path === "/api/browser/found") {
@@ -1215,7 +1305,9 @@ async function handleInner(request, env, storeOverride, ctx) {
       return json({ ok: true, ...res });
     }
     if (path === "/api/heartbeat") {
-      await store.heartbeat(auth.token_id, Number(body.speed || 0), now);
+      await store.heartbeat(auth.token_id, Number(body.speed || 0), now,
+        sanitizeKeySamples(body.key_samples,
+          String(body.client_version || "").startsWith("web-"), now));
       return json({ ok: true });
     }
     if (path === "/api/found") {
