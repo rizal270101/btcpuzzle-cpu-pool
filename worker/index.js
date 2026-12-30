@@ -54,6 +54,25 @@ export const claimRangeExp = (chunkIdx) => isBrowserChunk(chunkIdx) ? BROWSER_RA
 // bisa berbohong soal sidik jarinya; penutupnya aturan blokir akun+token+IP.
 // Rilis baru: tambahkan entri versi baru di sini SEBELUM menyebar zip-nya.
 export const OFFICIAL_CLIENTS = {
+  // v1.5/web-1.7: heartbeat membawa identitas mesin persisten +
+  // proof/progres klaim untuk halaman Akun Saya (tanpa request baru).
+  "1.5": {
+    client_sha256: "eb4c8ced0ed9ca25d62a3dc2fc3c27192950dd65cc0dbaecdcd6c2ae23883ad5",
+    binary: {
+      "cscan-x86_64": "126b28ac4cfa32c73980be895687b11e8db50961dcbcea858ad13574c7310324",
+      "cscan-x86_64-avx512": "7b838bd203e709d4e2b1c6010ac9bf2e31b053c872ed0cde3d0615acbfdd0332",
+      "cscan-x86_64-avx512-noifma": "c4b5b025d8c76ccd5f37b913ecbd84dba937cbd5ce946b7a60413b62b890c4da",
+      "cscan-aarch64": "2b535f916124567ac59f281d6a5e1613dd5e9d41c33d98d514865157fcb78539",
+      "python-fallback": "eb4c8ced0ed9ca25d62a3dc2fc3c27192950dd65cc0dbaecdcd6c2ae23883ad5",
+    },
+  },
+  "web-1.7": {
+    client_sha256: "5537979a958ec7c5a91044d0d01967fae054187ea0c272e74e8e8910d0f17f76",
+    binary: {
+      "browser-js": "03f1922aff278bca048dd2992c0688e065aea2ef58a4c2ed52a792178dd796bd",
+      "browser-gpu": "5537979a958ec7c5a91044d0d01967fae054187ea0c272e74e8e8910d0f17f76",
+    },
+  },
   "1.4": {
     client_sha256: "556142585f8e520202ac8ebb68bfd63bc2f43f6f350dcafd0d4317812c37565a",
     binary: {
@@ -408,9 +427,79 @@ function historyShape(a, totalKeys, browserRanges, activeBrowserClaim) {
   };
 }
 
+// ---------- mesin + progres klaim (halaman Akun Saya) ----------
+// Client install + Scan Browser mengirim identitas mesin persisten dan
+// proof/progres klaim aktif menumpang heartbeat yang sudah ada. Server
+// memvalidasi: klaim harus milik akun pengirim dan masih aktif, proof
+// dibatasi 0..6, key selesai dibatasi ukuran range. Range hex/chunk
+// tidak pernah ikut ke respons akun.
+export const MACHINE_ONLINE_SEC = 600;
+export function sanitizeMachine(body) {
+  const id = String((body && body.machine_id) || "");
+  if (!/^[A-Za-z0-9_-]{8,64}$/.test(id)) return null;
+  const name = String((body && body.machine_name) || "")
+    .replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 40);
+  const version = String((body && body.client_version) || "").slice(0, 16);
+  return { machine_id: id, name,
+    kind: version.startsWith("web-") ? "browser" : "install",
+    client_version: version };
+}
+export async function sanitizeProgress(store, auth, body, now) {
+  const claimId = Number(body && body.claim_id);
+  if (!Number.isInteger(claimId) || claimId <= 0) return null;
+  const claim = await store.getClaim(claimId, auth.account_id);
+  if (!claim || claim.status !== "active" || claim.expires_at <= now) return null;
+  const size = 2 ** claimRangeExp(claim.chunk_idx);
+  const clamp = (v, hi) => Math.max(0, Math.min(hi, Math.floor(Number(v) || 0)));
+  return { claim_id: claimId, proof_found: clamp(body.proof_found, PROOF_COUNT),
+    keys_done: clamp(body.keys_done, size) };
+}
+function machineShape(m, now) {
+  return { name: m.name || "", kind: m.kind || "install",
+    client_version: m.client_version || "",
+    online: m.last_seen_at >= now - MACHINE_ONLINE_SEC,
+    last_seen_at: m.last_seen_at, reported_speed: m.reported_speed || 0,
+    claim_id: m.claim_id ?? null, proof_found: m.proof_found ?? null,
+    keys_done: m.keys_done ?? null };
+}
+function claimShape(c, machines, now) {
+  const size = 2 ** claimRangeExp(c.chunk_idx);
+  const status = c.status === "active" && c.expires_at <= now ? "expired" : c.status;
+  const reps = machines.filter((m) => m.claim_id === c.id);
+  let proof = null, done = null, updated = null;
+  if (status === "completed") { proof = PROOF_COUNT; done = size; }
+  else if (reps.length) {
+    proof = Math.max(...reps.map((m) => m.proof_found ?? 0));
+    done = Math.max(...reps.map((m) => m.keys_done ?? 0));
+    updated = Math.max(...reps.map((m) => m.last_seen_at));
+  }
+  return { id: c.id, status, kind: isBrowserChunk(c.chunk_idx) ? "browser" : "install",
+    claimed_at: c.claimed_at, expires_at: c.expires_at,
+    completed_at: c.completed_at, range_size_keys: size,
+    proof_found: proof, proof_total: PROOF_COUNT, keys_done: done,
+    progress_percent: done === null ? null
+      : Math.round(done / size * 100 * 100) / 100,
+    progress_updated_at: updated };
+}
+function accountShape(a, tokens, claims, machines, now) {
+  const ms = [...machines].sort((x, y) =>
+    (y.last_seen_at >= now - MACHINE_ONLINE_SEC) -
+    (x.last_seen_at >= now - MACHINE_ONLINE_SEC) ||
+    y.last_seen_at - x.last_seen_at);
+  return { id: a.id, btc_address: a.btc_address, is_operator: !!a.is_operator,
+    contribution_keys: a.contribution_keys, ranges_completed: a.ranges_completed,
+    machines_total: ms.length,
+    machines_online: ms.filter((m) => m.last_seen_at >= now - MACHINE_ONLINE_SEC).length,
+    machines: ms.slice(0, 50).map((m) => machineShape(m, now)),
+    tokens: tokens.map((t) => ({ id: t.id, label: t.label, revoked: !!t.revoked,
+      last_seen_at: t.last_seen_at, reported_speed: t.reported_speed })),
+    claims: claims.map((c) => claimShape(c, ms, now)) };
+}
+
 // ---------- store: D1 (produksi) & memory (uji lokal) ----------
 export function createMemoryStore() {
   const accounts = new Map(), tokens = new Map(), claims = new Map();
+  const machines = new Map(); // "account_id|machine_id" -> baris mesin
   const proofs = new Map(), found = [];
   let nextAccount = 1, nextToken = 1, nextClaim = 1, nextFound = 1;
   return {
@@ -428,6 +517,10 @@ export function createMemoryStore() {
         for (const c of claims.values()) if (c.account_id === byId.id) c.account_id = byAddr.id;
         for (const t of tokens.values()) if (t.account_id === byId.id) t.account_id = byAddr.id;
         for (const f of found) if (f.account_id === byId.id) f.account_id = byAddr.id;
+        for (const [k, m] of [...machines]) if (m.account_id === byId.id) {
+          machines.delete(k); m.account_id = byAddr.id;
+          machines.set(byAddr.id + "|" + m.machine_id, m);
+        }
         accounts.delete(byId.id);
         return byAddr;
       }
@@ -550,10 +643,21 @@ export function createMemoryStore() {
       a.contribution_keys += keysCredited; a.ranges_completed += rangesIncrement;
       return true;
     },
-    async heartbeat(tokenId, speed, now, keySamples = []) {
-      const t = tokens.get(tokenId);
+    async heartbeat(auth, speed, now, keySamples = [], machine = null, progress = null) {
+      const t = tokens.get(auth.token_id);
       if (t) { t.last_seen_at = now; t.reported_speed = Math.max(0, speed | 0);
         if (keySamples.length) t.key_samples = keySamples; }
+      if (machine) {
+        const key = auth.account_id + "|" + machine.machine_id;
+        const old = machines.get(key);
+        machines.set(key, { account_id: auth.account_id, token_id: auth.token_id,
+          ...machine, last_seen_at: now,
+          reported_speed: Math.max(0, speed | 0),
+          claim_id: progress ? progress.claim_id : null,
+          proof_found: progress ? progress.proof_found : null,
+          keys_done: progress ? progress.keys_done : null,
+          created_at: old ? old.created_at : now });
+      }
     },
     async insertFound(accountId, claimId, ciphertext, now) {
       const r = { id: nextFound++, account_id: accountId, claim_id: claimId, ciphertext, created_at: now };
@@ -585,18 +689,18 @@ export function createMemoryStore() {
             estimated_share_btc: keys ? Math.round(a.contribution_keys / keys * 0.70 * 7.1 * 1e8) / 1e8 : 0 })),
       };
     },
-    async accountDetail(accountId) {
+    async accountIdByAddress(btc_address) {
+      const a = [...accounts.values()].find((x) => x.btc_address === btc_address);
+      return a ? a.id : null;
+    },
+    async accountDetail(accountId, now = Math.floor(Date.now() / 1000)) {
       const a = accounts.get(accountId);
       if (!a) return null;
-      return { id: a.id, btc_address: a.btc_address, is_operator: !!a.is_operator,
-        contribution_keys: a.contribution_keys, ranges_completed: a.ranges_completed,
-        tokens: [...tokens.values()].filter((t) => t.account_id === accountId)
-          .map((t) => ({ id: t.id, label: t.label, revoked: !!t.revoked,
-            last_seen_at: t.last_seen_at, reported_speed: t.reported_speed })),
-        claims: [...claims.values()].filter((c) => c.account_id === accountId)
-          .sort((x, y) => y.id - x.id).slice(0, 20)
-          .map((c) => ({ id: c.id, status: c.status, claimed_at: c.claimed_at,
-            expires_at: c.expires_at, completed_at: c.completed_at })) };
+      return accountShape(a,
+        [...tokens.values()].filter((t) => t.account_id === accountId),
+        [...claims.values()].filter((c) => c.account_id === accountId)
+          .sort((x, y) => y.id - x.id).slice(0, 20),
+        [...machines.values()].filter((m) => m.account_id === accountId), now);
     },
   };
 }
@@ -612,6 +716,26 @@ async function ensureProofTargetsColumn(db) {
     if (!/duplicate column|already exists/i.test(String(e && e.message))) throw e;
   }
   d1ProofTargetsMigratedFor = db;
+}
+let d1MachinesMigratedFor = null;
+async function ensureMachinesTable(db) {
+  // Migrasi mandiri: D1 produksi lama belum punya tabel machines.
+  if (d1MachinesMigratedFor === db) return;
+  await db.batch([
+    db.prepare(`CREATE TABLE IF NOT EXISTS machines (
+      account_id INTEGER NOT NULL, token_id INTEGER NOT NULL,
+      machine_id TEXT NOT NULL, name TEXT NOT NULL DEFAULT '',
+      kind TEXT NOT NULL DEFAULT 'install',
+      client_version TEXT NOT NULL DEFAULT '',
+      last_seen_at INTEGER NOT NULL,
+      reported_speed INTEGER NOT NULL DEFAULT 0,
+      claim_id INTEGER, proof_found INTEGER, keys_done INTEGER,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY(account_id, machine_id))`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_machines_account
+      ON machines(account_id, last_seen_at)`),
+  ]);
+  d1MachinesMigratedFor = db;
 }
 let d1KeySamplesMigratedFor = null;
 async function ensureKeySamplesColumn(db) {
@@ -636,6 +760,7 @@ export function createD1Store(db) {
       const byAddr = await one("SELECT * FROM accounts WHERE btc_address=?", btc_address);
       const byId = id ? await one("SELECT * FROM accounts WHERE id=?", id) : null;
       if (byAddr && byId && byAddr.id !== byId.id) {
+        await ensureMachinesTable(db);
         await db.batch([
           db.prepare(`UPDATE accounts SET contribution_keys=contribution_keys+?,
             ranges_completed=ranges_completed+?, is_operator=? WHERE id=?`)
@@ -644,6 +769,11 @@ export function createD1Store(db) {
           db.prepare("UPDATE claims SET account_id=? WHERE account_id=?").bind(byAddr.id, byId.id),
           db.prepare("UPDATE worker_tokens SET account_id=? WHERE account_id=?").bind(byAddr.id, byId.id),
           db.prepare("UPDATE found_reports SET account_id=? WHERE account_id=?").bind(byAddr.id, byId.id),
+          db.prepare(`INSERT OR IGNORE INTO machines
+            SELECT ?,token_id,machine_id,name,kind,client_version,last_seen_at,
+              reported_speed,claim_id,proof_found,keys_done,created_at
+            FROM machines WHERE account_id=?`).bind(byAddr.id, byId.id),
+          db.prepare("DELETE FROM machines WHERE account_id=?").bind(byId.id),
           db.prepare("DELETE FROM accounts WHERE id=?").bind(byId.id),
         ]);
         return one("SELECT * FROM accounts WHERE id=?", byAddr.id);
@@ -776,16 +906,34 @@ export function createD1Store(db) {
       ]);
       return res[0].meta.changes === 1;
     },
-    async heartbeat(tokenId, speed, now, keySamples = []) {
+    async heartbeat(auth, speed, now, keySamples = [], machine = null, progress = null) {
       await ensureKeySamplesColumn(db);
-      if (keySamples.length) {
-        await run(`UPDATE worker_tokens SET last_seen_at=?,reported_speed=?,
-          last_key_samples=? WHERE id=?`,
-          now, Math.max(0, speed | 0), JSON.stringify(keySamples), tokenId);
-      } else {
-        await run("UPDATE worker_tokens SET last_seen_at=?,reported_speed=? WHERE id=?",
-          now, Math.max(0, speed | 0), tokenId);
+      const spd = Math.max(0, speed | 0);
+      const stmts = [keySamples.length
+        ? db.prepare(`UPDATE worker_tokens SET last_seen_at=?,reported_speed=?,
+            last_key_samples=? WHERE id=?`)
+            .bind(now, spd, JSON.stringify(keySamples), auth.token_id)
+        : db.prepare("UPDATE worker_tokens SET last_seen_at=?,reported_speed=? WHERE id=?")
+            .bind(now, spd, auth.token_id)];
+      if (machine) {
+        await ensureMachinesTable(db);
+        stmts.push(db.prepare(`INSERT INTO machines(account_id,token_id,machine_id,
+            name,kind,client_version,last_seen_at,reported_speed,claim_id,
+            proof_found,keys_done,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+          ON CONFLICT(account_id,machine_id) DO UPDATE SET
+            token_id=excluded.token_id,name=excluded.name,kind=excluded.kind,
+            client_version=excluded.client_version,
+            last_seen_at=excluded.last_seen_at,
+            reported_speed=excluded.reported_speed,
+            claim_id=excluded.claim_id,proof_found=excluded.proof_found,
+            keys_done=excluded.keys_done`)
+          .bind(auth.account_id, auth.token_id, machine.machine_id, machine.name,
+            machine.kind, machine.client_version, now, spd,
+            progress ? progress.claim_id : null,
+            progress ? progress.proof_found : null,
+            progress ? progress.keys_done : null, now));
       }
+      await db.batch(stmts);
     },
     async insertFound(accountId, claimId, ciphertext, now) {
       const r = await run("INSERT INTO found_reports(account_id,claim_id,ciphertext,created_at) VALUES(?,?,?,?)",
@@ -822,16 +970,23 @@ export function createD1Store(db) {
           contribution_percent: Math.round(a.contribution_keys / keys * 100 * 10000) / 10000,
           estimated_share_btc: Math.round(a.contribution_keys / keys * 0.70 * 7.1 * 1e8) / 1e8 })) };
     },
-    async accountDetail(accountId) {
+    async accountIdByAddress(btc_address) {
+      const a = await one("SELECT id FROM accounts WHERE btc_address=?", btc_address);
+      return a ? a.id : null;
+    },
+    async accountDetail(accountId, now = Math.floor(Date.now() / 1000)) {
       const a = await one("SELECT * FROM accounts WHERE id=?", accountId);
       if (!a) return null;
+      await ensureMachinesTable(db);
       const tokens = await all(`SELECT id,label,revoked,last_seen_at,reported_speed
         FROM worker_tokens WHERE account_id=? ORDER BY id DESC`, accountId);
-      const claims = await all(`SELECT id,status,claimed_at,expires_at,completed_at
+      const claims = await all(`SELECT id,status,chunk_idx,claimed_at,expires_at,completed_at
         FROM claims WHERE account_id=? ORDER BY id DESC LIMIT 20`, accountId);
-      return { id: a.id, btc_address: a.btc_address, is_operator: !!a.is_operator,
-        contribution_keys: a.contribution_keys, ranges_completed: a.ranges_completed,
-        tokens: tokens.map((t) => ({ ...t, revoked: !!t.revoked })), claims };
+      const machines = await all(`SELECT name,kind,client_version,last_seen_at,
+        reported_speed,claim_id,proof_found,keys_done
+        FROM machines WHERE account_id=? ORDER BY last_seen_at DESC LIMIT 200`,
+        accountId);
+      return accountShape(a, tokens, claims, machines, now);
     },
   };
 }
@@ -1196,7 +1351,12 @@ async function handleInner(request, env, storeOverride, ctx) {
         return json({ ok: true, reports: await store.listFound(20) });
       }
       if (path === "/admin/account" && request.method === "GET") {
-        const detail = await store.accountDetail(Number(url.searchParams.get("account_id") || 0));
+        // Per alamat BTC lebih benar sesudah penyatuan akun scan browser
+        // (id website bisa beda dari id akun alamat di Worker).
+        const byAddr = url.searchParams.get("btc_address");
+        const accountId = byAddr ? await store.accountIdByAddress(byAddr)
+          : Number(url.searchParams.get("account_id") || 0);
+        const detail = accountId ? await store.accountDetail(accountId, now) : null;
         return detail ? json({ ok: true, account: detail })
           : json({ error: "Akun tidak ditemukan" }, 404);
       }
@@ -1254,8 +1414,10 @@ async function handleInner(request, env, storeOverride, ctx) {
                       history: await store.accountHistory(address, now) });
       }
       if (path === "/api/browser/heartbeat") {
-        await store.heartbeat(auth.token_id, Number(body.speed || 0), now,
-          sanitizeKeySamples(body.key_samples, true, now));
+        await store.heartbeat(auth, Number(body.speed || 0), now,
+          sanitizeKeySamples(body.key_samples, true, now),
+          sanitizeMachine(body),
+          await sanitizeProgress(store, auth, body, now));
         return json({ ok: true });
       }
       if (path === "/api/browser/found") {
@@ -1305,9 +1467,11 @@ async function handleInner(request, env, storeOverride, ctx) {
       return json({ ok: true, ...res });
     }
     if (path === "/api/heartbeat") {
-      await store.heartbeat(auth.token_id, Number(body.speed || 0), now,
+      await store.heartbeat(auth, Number(body.speed || 0), now,
         sanitizeKeySamples(body.key_samples,
-          String(body.client_version || "").startsWith("web-"), now));
+          String(body.client_version || "").startsWith("web-"), now),
+        sanitizeMachine(body),
+        await sanitizeProgress(store, auth, body, now));
       return json({ ok: true });
     }
     if (path === "/api/found") {
