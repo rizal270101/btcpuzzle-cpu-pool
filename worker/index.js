@@ -26,6 +26,18 @@ export const PROOF_COUNT = 6;
 export const CLAIM_EXPIRY_DAYS = 14;
 export const MAX_ACTIVE_CLAIMS = 3;
 export const OPERATOR_SHARE_PERCENT = 30; // 30% operator / 70% kontributor (keputusan Hai 30 Des 2026)
+// Scan dari Browser: klaim mini 2^22 key dari partisi khusus di ujung
+// rentang (chunk normal teratas dicadangkan), supaya tidak tumpang tindih
+// dengan range normal 2^40 dan tidak mengunci range besar untuk kerja
+// kecil. chunk_idx browser = BROWSER_CHUNK_OFFSET + indeks mini.
+export const BROWSER_RANGE_EXP = 22;
+export const BROWSER_KEYS_PER_RANGE = 2 ** BROWSER_RANGE_EXP;
+export const BROWSER_RESERVED_CHUNKS = 1 << 20; // 0,098% rentang, khusus browser
+export const BROWSER_CHUNK_OFFSET = 2 ** 31; // bukan 1<<31 (negatif di JS)
+export const BROWSER_MINI_COUNT = BROWSER_RESERVED_CHUNKS * 2 ** (RANGE_SIZE_EXP - BROWSER_RANGE_EXP); // 2^38
+export const BROWSER_CLAIM_EXPIRY_SEC = 2 * 3600;
+export const isBrowserChunk = (chunkIdx) => Number(chunkIdx) >= BROWSER_CHUNK_OFFSET;
+export const claimRangeExp = (chunkIdx) => isBrowserChunk(chunkIdx) ? BROWSER_RANGE_EXP : RANGE_SIZE_EXP;
 // Daftar sidik jari client resmi: versi -> { client_sha256, binary: nama->sha256 }.
 // Klaim + heartbeat WAJIB melaporkan sidik jari yang ada di sini; yang tidak
 // dikenal ditolak (403) sehingga client hasil utak-atik tidak mendapat range.
@@ -43,6 +55,18 @@ export const OFFICIAL_CLIENTS = {
       "python-fallback": "ea5fd89f13292cfa41d0a03d40efd90df6fbe269dbc8f505d8f5333a530eff22",
     },
   },
+  // Client web (Scan dari Browser): client_sha256 = SHA-256
+  // assets/browser-scan.js, binary browser-js = SHA-256
+  // assets/browser-worker.js, browser-gpu = file utama yang sama
+  // (shader WGSL ada di dalamnya). Deploy Worker + kedua aset bersamaan;
+  // ubah aset = perbarui hash di sini dulu.
+  "web-1.0": {
+    client_sha256: "4fd78f620afeb62c7ffb6ffb02d8cc4535e0a3d06ab30d733b3d899ca4fe9c31",
+    binary: {
+      "browser-js": "e9bac3cc4fbe324945c43926094dc91f59ed281b8952312365881f6900353eeb",
+      "browser-gpu": "4fd78f620afeb62c7ffb6ffb02d8cc4535e0a3d06ab30d733b3d899ca4fe9c31",
+    },
+  },
 };
 export function officialClientOk(body) {
   const rel = OFFICIAL_CLIENTS[String((body && body.client_version) || "")];
@@ -52,6 +76,7 @@ export function officialClientOk(body) {
   return !!want && String(body.binary_sha256 || "").toLowerCase() === want;
 }
 const TOTAL_CHUNKS = 1 << (70 - RANGE_SIZE_EXP); // 2^30 range
+const NORMAL_CHUNKS = TOTAL_CHUNKS - BROWSER_RESERVED_CHUNKS;
 const KEYS_PER_RANGE = 2 ** RANGE_SIZE_EXP;
 
 // ---------- util bytes/hex ----------
@@ -264,8 +289,9 @@ export function createMemoryStore() {
       const a = accounts.get(t.account_id);
       return a ? { token_id: t.id, account_id: a.id, btc_address: a.btc_address, is_operator: a.is_operator } : null;
     },
-    async countActiveClaims(accountId, now) {
-      return [...claims.values()].filter((c) => c.account_id === accountId && c.status === "active" && c.expires_at > now).length;
+    async countActiveClaims(accountId, now, browser) {
+      return [...claims.values()].filter((c) => c.account_id === accountId && c.status === "active" &&
+        c.expires_at > now && (browser === undefined || isBrowserChunk(c.chunk_idx) === browser)).length;
     },
     async expireClaims(now) {
       for (const c of claims.values()) if (c.status === "active" && c.expires_at <= now) c.status = "expired";
@@ -291,12 +317,12 @@ export function createMemoryStore() {
     },
     async getProofHashes(claimId) { return [...(proofs.get(claimId) || [])]; },
     async expireClaim(id) { const c = claims.get(id); if (c && c.status === "active") c.status = "expired"; },
-    async completeClaim(id, accountId, keysCredited, now) {
+    async completeClaim(id, accountId, keysCredited, now, rangesIncrement = 1) {
       const c = claims.get(id);
       if (!c || c.status !== "active" || c.credited) return false;
       c.status = "completed"; c.completed_at = now; c.credited = 1;
       const a = accounts.get(accountId);
-      a.contribution_keys += keysCredited; a.ranges_completed += 1;
+      a.contribution_keys += keysCredited; a.ranges_completed += rangesIncrement;
       return true;
     },
     async heartbeat(tokenId, speed, now) {
@@ -313,7 +339,8 @@ export function createMemoryStore() {
       const keys = accs.reduce((s, a) => s + a.contribution_keys, 0);
       const online = [...tokens.values()].filter((t) => !t.revoked && t.last_seen_at >= now - 600);
       return {
-        ranges_completed: [...claims.values()].filter((c) => c.status === "completed").length,
+        ranges_completed: [...claims.values()].filter((c) => c.status === "completed" && !isBrowserChunk(c.chunk_idx)).length,
+        browser_ranges_completed: [...claims.values()].filter((c) => c.status === "completed" && isBrowserChunk(c.chunk_idx)).length,
         keys_verified: keys,
         workers_online: online.length,
         pool_speed: online.reduce((s, t) => s + t.reported_speed, 0),
@@ -371,8 +398,10 @@ export function createD1Store(db) {
         FROM worker_tokens t JOIN accounts a ON a.id=t.account_id
         WHERE t.token_hash=? AND t.revoked=0`, hash);
     },
-    async countActiveClaims(accountId, now) {
-      const r = await one("SELECT COUNT(*) AS n FROM claims WHERE account_id=? AND status='active' AND expires_at>?", accountId, now);
+    async countActiveClaims(accountId, now, browser) {
+      const kind = browser === undefined ? "" :
+        browser ? ` AND chunk_idx>=${BROWSER_CHUNK_OFFSET}` : ` AND chunk_idx<${BROWSER_CHUNK_OFFSET}`;
+      const r = await one("SELECT COUNT(*) AS n FROM claims WHERE account_id=? AND status='active' AND expires_at>?" + kind, accountId, now);
       return r.n;
     },
     async expireClaims(now) {
@@ -406,16 +435,16 @@ export function createD1Store(db) {
     async expireClaim(id) {
       await run("UPDATE claims SET status='expired' WHERE id=? AND status='active'", id);
     },
-    async completeClaim(id, accountId, keysCredited, now) {
+    async completeClaim(id, accountId, keysCredited, now, rangesIncrement = 1) {
       // credit_token acak mengikat kredit ke transisi klaim ini saja,
       // jadi submit ganda/race tidak bisa mengkredit dua kali.
       const creditToken = bytesToHex(randomBytes(16));
       const res = await db.batch([
         db.prepare(`UPDATE claims SET status='completed',completed_at=?,credited=1,credit_token=?
           WHERE id=? AND status='active' AND credited=0`).bind(now, creditToken, id),
-        db.prepare(`UPDATE accounts SET contribution_keys=contribution_keys+?,ranges_completed=ranges_completed+1
+        db.prepare(`UPDATE accounts SET contribution_keys=contribution_keys+?,ranges_completed=ranges_completed+?
           WHERE id=? AND EXISTS(SELECT 1 FROM claims WHERE id=? AND credit_token=?)`)
-          .bind(keysCredited, accountId, id, creditToken),
+          .bind(keysCredited, rangesIncrement, accountId, id, creditToken),
       ]);
       return res[0].meta.changes === 1;
     },
@@ -432,14 +461,16 @@ export function createD1Store(db) {
       return all("SELECT id,account_id,claim_id,ciphertext,created_at FROM found_reports ORDER BY id DESC LIMIT ?", limit);
     },
     async stats(now) {
-      const ranges = (await one("SELECT COUNT(*) AS n FROM claims WHERE status='completed'")).n;
+      const ranges = (await one(`SELECT COUNT(*) AS n FROM claims WHERE status='completed' AND chunk_idx<${BROWSER_CHUNK_OFFSET}`)).n;
+      const browserRanges = (await one(`SELECT COUNT(*) AS n FROM claims WHERE status='completed' AND chunk_idx>=${BROWSER_CHUNK_OFFSET}`)).n;
       const keys = (await one("SELECT COALESCE(SUM(contribution_keys),0) AS n FROM accounts")).n;
       const online = await one(`SELECT COUNT(*) AS n, COALESCE(SUM(reported_speed),0) AS speed
         FROM worker_tokens WHERE revoked=0 AND last_seen_at>=?`, now - 600);
       const accounts = (await one("SELECT COUNT(*) AS n FROM accounts")).n;
       const topRows = keys > 0 ? await all(`SELECT btc_address,contribution_keys,ranges_completed,is_operator
         FROM accounts WHERE contribution_keys>0 ORDER BY contribution_keys DESC LIMIT 20`) : [];
-      return { ranges_completed: ranges, keys_verified: keys, workers_online: online.n,
+      return { ranges_completed: ranges, browser_ranges_completed: browserRanges,
+        keys_verified: keys, workers_online: online.n,
         pool_speed: online.speed, accounts,
         top: topRows.map((a) => ({ address: maskAddress(a.btc_address), operator: !!a.is_operator,
           ranges_completed: a.ranges_completed,
@@ -462,6 +493,11 @@ export function createD1Store(db) {
 
 // ---------- logika pool ----------
 export function chunkStart(chunkIdx) {
+  if (isBrowserChunk(chunkIdx)) {
+    const mini = BigInt(chunkIdx) - BigInt(BROWSER_CHUNK_OFFSET);
+    const reservedStart = BASE + (BigInt(NORMAL_CHUNKS) << BigInt(RANGE_SIZE_EXP));
+    return reservedStart + (mini << BigInt(BROWSER_RANGE_EXP));
+  }
   return BASE + (BigInt(chunkIdx) << BigInt(RANGE_SIZE_EXP));
 }
 export async function combinedProof(nonceHex, proofKeysHex) {
@@ -477,33 +513,48 @@ class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
-async function claimRange(store, auth, now) {
-  if (await store.countActiveClaims(auth.account_id, now) >= MAX_ACTIVE_CLAIMS) {
+async function claimRange(store, auth, now, browser = false) {
+  if (browser) {
+    // Satu klaim browser aktif per akun; tidak memakan jatah client install.
+    if (await store.countActiveClaims(auth.account_id, now, true) >= 1) {
+      throw new HttpError(409, "Masih ada klaim browser aktif, selesaikan atau tunggu kedaluwarsa");
+    }
+  } else if (await store.countActiveClaims(auth.account_id, now, false) >= MAX_ACTIVE_CLAIMS) {
     throw new HttpError(409, "Batas klaim aktif tercapai, selesaikan dulu range yang ada");
   }
   await store.expireClaims(now);
+  const rangeExp = browser ? BROWSER_RANGE_EXP : RANGE_SIZE_EXP;
   for (let attempt = 0; attempt < 20; attempt++) {
     let chunkIdx = null;
     for (let i = 0; i < 200 && chunkIdx === null; i++) {
-      const cand = randomBelow(TOTAL_CHUNKS);
+      let cand;
+      if (browser) {
+        // indeks mini acak 38-bit (CSPRNG) di partisi browser
+        const b = randomBytes(5);
+        let v = 0;
+        for (const x of b) v = v * 256 + x;
+        cand = BROWSER_CHUNK_OFFSET + (v % BROWSER_MINI_COUNT);
+      } else {
+        cand = randomBelow(NORMAL_CHUNKS);
+      }
       if (!(await store.chunkTaken(cand, now))) chunkIdx = cand;
     }
     if (chunkIdx === null) throw new HttpError(409, "Tidak menemukan range bebas, coba lagi");
     const start = chunkStart(chunkIdx);
     const offsets = new Set();
     while (offsets.size < PROOF_COUNT) {
-      // offset acak 40-bit di dalam range (CSPRNG)
+      // offset acak di dalam range (CSPRNG)
       const b = randomBytes(5);
       let v = 0n;
       for (const x of b) v = (v << 8n) | BigInt(x);
-      offsets.add(v);
+      offsets.add(v & ((1n << BigInt(rangeExp)) - 1n));
     }
     const proofKeys = [...offsets].map((o) => start + o)
       .sort((a, b) => (a < b ? -1 : 1));
     const proofKeysHex = proofKeys.map((k) => k.toString(16).padStart(64, "0"));
     const nonce = bytesToHex(randomBytes(16));
     const proofHash = await combinedProof(nonce, proofKeysHex);
-    const expires = now + CLAIM_EXPIRY_DAYS * 86400;
+    const expires = now + (browser ? BROWSER_CLAIM_EXPIRY_SEC : CLAIM_EXPIRY_DAYS * 86400);
     let claimId;
     try {
       claimId = await store.insertClaim(
@@ -516,8 +567,9 @@ async function claimRange(store, auth, now) {
     }
     return {
       claim_id: claimId, puzzle: PUZZLE, target_hash160: TARGET_HASH160,
-      range_start_hex: start.toString(16), range_size_exp: RANGE_SIZE_EXP,
-      range_size_keys: KEYS_PER_RANGE, nonce, expires_at: expires,
+      mode: browser ? "browser" : "install",
+      range_start_hex: start.toString(16), range_size_exp: rangeExp,
+      range_size_keys: 2 ** rangeExp, nonce, expires_at: expires,
       proof_targets_hash160: await hash160OfPrivkeys(proofKeys),
       // proof_keys TIDAK pernah dikirim ke client.
     };
@@ -543,7 +595,8 @@ async function submitProof(store, auth, body, now) {
   const padded = keys.map((k) => k.padStart(64, "0"));
   if (new Set(padded).size !== padded.length) throw new HttpError(422, "Proof key duplikat");
   const start = chunkStart(claim.chunk_idx);
-  const end = start + (1n << BigInt(RANGE_SIZE_EXP));
+  const rangeExp = claimRangeExp(claim.chunk_idx);
+  const end = start + (1n << BigInt(rangeExp));
   for (const k of padded) {
     const v = BigInt("0x" + k);
     if (v < start || v >= end) throw new HttpError(422, "Proof key di luar range klaim");
@@ -558,16 +611,21 @@ async function submitProof(store, auth, body, now) {
       !timingSafeEqual(claim.proof_hash, await combinedProof(claim.nonce, padded))) {
     throw new HttpError(422, "Bukti gabungan SHA256 tidak cocok");
   }
-  const done = await store.completeClaim(claimId, auth.account_id, KEYS_PER_RANGE, now);
+  const keysCredited = 2 ** rangeExp;
+  const done = await store.completeClaim(claimId, auth.account_id, keysCredited, now,
+    isBrowserChunk(claim.chunk_idx) ? 0 : 1);
   if (!done) throw new HttpError(422, "Klaim sudah diproses");
-  return { claim_id: claimId, keys_credited: KEYS_PER_RANGE };
+  return { claim_id: claimId, keys_credited: keysCredited,
+           mode: isBrowserChunk(claim.chunk_idx) ? "browser" : "install" };
 }
 
 async function publicStats(store, now) {
   const s = await store.stats(now);
   return {
     puzzle: PUZZLE, ranges_completed: s.ranges_completed,
-    range_size_keys: KEYS_PER_RANGE, keys_verified: s.keys_verified,
+    browser_ranges_completed: s.browser_ranges_completed || 0,
+    range_size_keys: KEYS_PER_RANGE, browser_range_size_keys: BROWSER_KEYS_PER_RANGE,
+    keys_verified: s.keys_verified,
     percent_swept: s.keys_verified / 2 ** 70 * 100,
     workers_online: s.workers_online,
     pool_speed_keys_per_sec: s.pool_speed, accounts: s.accounts,
@@ -620,7 +678,34 @@ function rateOk(key, now) {
   return hits <= 120;
 }
 
+const CORS_ORIGINS = new Set([
+  "https://btcpuzzle-cpu.my.id",
+  "https://www.btcpuzzle-cpu.my.id",
+]);
+function corsHeaders(request) {
+  const origin = request.headers.get("Origin") || "";
+  if (!CORS_ORIGINS.has(origin)) return {};
+  return {
+    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, X-Worker-Token, Authorization",
+    "Access-Control-Max-Age": "86400",
+    "Vary": "Origin",
+  };
+}
 export async function handleRequest(request, env, storeOverride, ctx) {
+  // Preflight browser (Scan dari Browser + statistik hidup): tanpa auth.
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: corsHeaders(request) });
+  }
+  const res = await handleInner(request, env, storeOverride, ctx);
+  const cors = corsHeaders(request);
+  if (!Object.keys(cors).length) return res;
+  const headers = new Headers(res.headers);
+  for (const [k, v] of Object.entries(cors)) headers.set(k, v);
+  return new Response(res.body, { status: res.status, headers });
+}
+async function handleInner(request, env, storeOverride, ctx) {
   const store = storeOverride || (env && env.DB ? createD1Store(env.DB) : createMemoryStore());
   const url = new URL(request.url);
   const path = url.pathname.replace(/\.php$/, "").replace(/\/$/, "") || "/";
@@ -688,10 +773,19 @@ export async function handleRequest(request, env, storeOverride, ctx) {
     if ((path === "/api/claim" || path === "/api/heartbeat") && !officialClientOk(body)) {
       return json({ error: "Client tidak dikenal: pakai client resmi terbaru dari website (sidik jari binary tidak cocok)" }, 403);
     }
-    if (path === "/api/claim") return json({ ok: true, claim: await claimRange(store, auth, now) });
+    if (path === "/api/claim") {
+      const browser = body.mode === "browser";
+      // Mode browser hanya untuk client web resmi, dan sebaliknya.
+      if (browser !== String(body.client_version || "").startsWith("web-")) {
+        return json({ error: "Mode klaim tidak cocok dengan client" }, 403);
+      }
+      return json({ ok: true, claim: await claimRange(store, auth, now, browser) });
+    }
     if (path === "/api/submit") {
       const res = await submitProof(store, auth, body, now);
-      notifyLater(env, ctx, "✅ Range selesai terverifikasi di pool BTC Puzzle CPU (klaim #" + res.claim_id + ").");
+      if (res.mode !== "browser") {
+        notifyLater(env, ctx, "✅ Range selesai terverifikasi di pool BTC Puzzle CPU (klaim #" + res.claim_id + ").");
+      }
       return json({ ok: true, ...res });
     }
     if (path === "/api/heartbeat") {
