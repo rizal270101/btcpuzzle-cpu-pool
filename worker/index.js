@@ -68,6 +68,20 @@ export const OFFICIAL_CLIENTS = {
   // assets/browser-worker.js, browser-gpu = file utama yang sama
   // (shader WGSL ada di dalamnya). Deploy Worker + kedua aset bersamaan;
   // ubah aset = perbarui hash di sini dulu.
+  "web-1.5": {
+    client_sha256: "e642df79ea3378bdc98747e6274347ea9c6f837b252bd697844c1bae9c46b999",
+    binary: {
+      "browser-js": "03f1922aff278bca048dd2992c0688e065aea2ef58a4c2ed52a792178dd796bd",
+      "browser-gpu": "e642df79ea3378bdc98747e6274347ea9c6f837b252bd697844c1bae9c46b999",
+    },
+  },
+  "web-1.4": {
+    client_sha256: "abac6e26356e9d8a5d0ba7a313a000b255890ad11186ece1c7fbbe28870e391f",
+    binary: {
+      "browser-js": "03f1922aff278bca048dd2992c0688e065aea2ef58a4c2ed52a792178dd796bd",
+      "browser-gpu": "abac6e26356e9d8a5d0ba7a313a000b255890ad11186ece1c7fbbe28870e391f",
+    },
+  },
   "web-1.3": {
     client_sha256: "6c925763a26c00794a42f5fe3a90bf0b639e1b9a833311597da011366da68a47",
     binary: {
@@ -472,13 +486,17 @@ export function createMemoryStore() {
       return [...claims.values()].some((c) => c.chunk_idx === chunkIdx &&
         (c.status === "completed" || (c.status === "active" && c.expires_at > now)));
     },
-    async insertClaim(c, proofKeyHashes) {
+    async insertClaim(c, proofKeyHashes, proofTargets = null) {
       for (const o of claims.values()) {
         if (o.chunk_idx === c.chunk_idx && (o.status === "active" || o.status === "completed")) {
           throw new Error("UNIQUE constraint failed: claims.chunk_idx");
         }
       }
-      const claim = { ...c, id: nextClaim++, status: "active", completed_at: null, credited: 0, credit_token: null };
+      // proof_targets (hash160 target proof, bukan proof key) disimpan
+      // supaya klaim browser aktif bisa dikirim ulang ke perangkat baru
+      // dengan alamat BTC yang sama (pindah HP tidak ditolak 409).
+      const claim = { ...c, id: nextClaim++, status: "active", completed_at: null, credited: 0, credit_token: null,
+        proof_targets: proofTargets ? JSON.stringify(proofTargets) : null };
       claims.set(claim.id, claim);
       proofs.set(claim.id, [...proofKeyHashes]);
       return claim.id;
@@ -492,6 +510,18 @@ export function createMemoryStore() {
       return c ? { ...c } : null;
     },
     async getProofHashes(claimId) { return [...(proofs.get(claimId) || [])]; },
+    async getActiveBrowserClaim(accountId, now) {
+      const act = [...claims.values()].filter((c) => c.account_id === accountId &&
+        c.status === "active" && c.expires_at > now && isBrowserChunk(c.chunk_idx))
+        .sort((a, b) => b.id - a.id);
+      return act.length ? { ...act[0] } : null;
+    },
+    async resumeClaim(id, tokenId, expiresAt) {
+      const c = claims.get(id);
+      if (!c || c.status !== "active") return false;
+      c.token_id = tokenId; c.expires_at = expiresAt;
+      return true;
+    },
     async expireClaim(id) { const c = claims.get(id); if (c && c.status === "active") c.status = "expired"; },
     async completeClaim(id, accountId, keysCredited, now, rangesIncrement = 1) {
       const c = claims.get(id);
@@ -546,6 +576,18 @@ export function createMemoryStore() {
   };
 }
 
+let d1ProofTargetsMigratedFor = null;
+async function ensureProofTargetsColumn(db) {
+  // Migrasi mandiri: D1 produksi lama belum punya kolom proof_targets.
+  // ALTER gagal "duplicate column" bila sudah ada -> abaikan.
+  if (d1ProofTargetsMigratedFor === db) return;
+  try {
+    await db.prepare("ALTER TABLE claims ADD COLUMN proof_targets TEXT").run();
+  } catch (e) {
+    if (!/duplicate column|already exists/i.test(String(e && e.message))) throw e;
+  }
+  d1ProofTargetsMigratedFor = db;
+}
 export function createD1Store(db) {
   const one = async (sql, ...bind) => db.prepare(sql).bind(...bind).first();
   const all = async (sql, ...bind) => (await db.prepare(sql).bind(...bind).all()).results;
@@ -644,12 +686,16 @@ export function createD1Store(db) {
         AND (status='completed' OR (status='active' AND expires_at>?))`, chunkIdx, now);
       return r.n > 0;
     },
-    async insertClaim(c, proofKeyHashes) {
+    async insertClaim(c, proofKeyHashes, proofTargets = null) {
+      await ensureProofTargetsColumn(db);
       // Indeks unik parsial (schema.sql) menolak chunk aktif/selesai ganda;
       // batch D1 atomik: klaim + hash proof masuk bersama atau tidak sama sekali.
-      const stmts = [db.prepare(`INSERT INTO claims(account_id,token_id,chunk_idx,nonce,proof_hash,status,claimed_at,expires_at)
-        VALUES(?,?,?,?,?,'active',?,?)`)
-        .bind(c.account_id, c.token_id, c.chunk_idx, c.nonce, c.proof_hash, c.claimed_at, c.expires_at)];
+      // proof_targets = JSON hash160 target proof (bukan proof key), agar
+      // klaim browser aktif bisa dikirim ulang ke perangkat baru.
+      const stmts = [db.prepare(`INSERT INTO claims(account_id,token_id,chunk_idx,nonce,proof_hash,status,claimed_at,expires_at,proof_targets)
+        VALUES(?,?,?,?,?,'active',?,?,?)`)
+        .bind(c.account_id, c.token_id, c.chunk_idx, c.nonce, c.proof_hash, c.claimed_at, c.expires_at,
+          proofTargets ? JSON.stringify(proofTargets) : null)];
       for (const h of proofKeyHashes) {
         stmts.push(db.prepare(
           "INSERT INTO claim_proofs(claim_id,proof_key_hash) VALUES((SELECT MAX(id) FROM claims),?)").bind(h));
@@ -666,6 +712,17 @@ export function createD1Store(db) {
     async getProofHashes(claimId) {
       return (await all("SELECT proof_key_hash FROM claim_proofs WHERE claim_id=?", claimId))
         .map((r) => r.proof_key_hash);
+    },
+    async getActiveBrowserClaim(accountId, now) {
+      await ensureProofTargetsColumn(db);
+      return one(`SELECT * FROM claims WHERE account_id=? AND status='active'
+        AND expires_at>? AND chunk_idx>=${BROWSER_CHUNK_OFFSET}
+        ORDER BY id DESC LIMIT 1`, accountId, now);
+    },
+    async resumeClaim(id, tokenId, expiresAt) {
+      const r = await run(`UPDATE claims SET token_id=?,expires_at=?
+        WHERE id=? AND status='active'`, tokenId, expiresAt, id);
+      return r.meta.changes === 1;
     },
     async expireClaim(id) {
       await run("UPDATE claims SET status='expired' WHERE id=? AND status='active'", id);
@@ -749,15 +806,38 @@ class HttpError extends Error {
 }
 
 async function claimRange(store, auth, now, browser = false) {
+  await store.expireClaims(now);
   if (browser) {
-    // Satu klaim browser aktif per akun; tidak memakan jatah client install.
-    if (await store.countActiveClaims(auth.account_id, now, true) >= 1) {
-      throw new HttpError(409, "Masih ada klaim browser aktif, selesaikan atau tunggu kedaluwarsa");
+    // Satu klaim browser aktif per akun; tidak memakan jatah client
+    // install. Pindah HP/perangkat dengan alamat BTC yang sama TIDAK
+    // ditolak: klaim aktif yang sama dikirim ulang (diambil alih
+    // perangkat baru, kedaluwarsa diperpanjang). Perangkat lama yang
+    // masih scan range sama tidak masalah: submit pertama yang valid
+    // yang dikredit, submit berikutnya ditolak sudah-diproses.
+    const active = await store.getActiveBrowserClaim(auth.account_id, now);
+    if (active) {
+      let targets = null;
+      try { targets = JSON.parse(active.proof_targets || "null"); } catch { targets = null; }
+      if (Array.isArray(targets) && targets.length === PROOF_COUNT) {
+        const expires = now + BROWSER_CLAIM_EXPIRY_SEC;
+        await store.resumeClaim(active.id, auth.token_id, expires);
+        return {
+          claim_id: active.id, puzzle: PUZZLE, target_hash160: TARGET_HASH160,
+          mode: "browser", resumed: true,
+          range_start_hex: chunkStart(active.chunk_idx).toString(16),
+          range_size_exp: BROWSER_RANGE_EXP,
+          range_size_keys: BROWSER_KEYS_PER_RANGE, nonce: active.nonce,
+          expires_at: expires, proof_targets_hash160: targets,
+        };
+      }
+      // Klaim lama sebelum proof_targets disimpan: tidak bisa dikirim
+      // ulang, kedaluwarsakan supaya pengguna tidak macet sampai 2 jam,
+      // lalu lanjut membuat klaim baru di bawah.
+      await store.expireClaim(active.id);
     }
   } else if (await store.countActiveClaims(auth.account_id, now, false) >= MAX_ACTIVE_CLAIMS) {
     throw new HttpError(409, "Batas klaim aktif tercapai, selesaikan dulu range yang ada");
   }
-  await store.expireClaims(now);
   const rangeExp = browser ? BROWSER_RANGE_EXP : RANGE_SIZE_EXP;
   for (let attempt = 0; attempt < 20; attempt++) {
     let chunkIdx = null;
@@ -790,12 +870,14 @@ async function claimRange(store, auth, now, browser = false) {
     const nonce = bytesToHex(randomBytes(16));
     const proofHash = await combinedProof(nonce, proofKeysHex);
     const expires = now + (browser ? BROWSER_CLAIM_EXPIRY_SEC : CLAIM_EXPIRY_DAYS * 86400);
+    const proofTargets = await hash160OfPrivkeys(proofKeys);
     let claimId;
     try {
       claimId = await store.insertClaim(
         { account_id: auth.account_id, token_id: auth.token_id, chunk_idx: chunkIdx,
           nonce, proof_hash: proofHash, claimed_at: now, expires_at: expires },
-        await Promise.all(proofKeysHex.map((k) => sha256Hex(hexToBytes(k)))));
+        await Promise.all(proofKeysHex.map((k) => sha256Hex(hexToBytes(k)))),
+        proofTargets);
     } catch (e) {
       if (/unique|constraint/i.test(String(e && e.message))) continue; // race chunk, coba lagi
       throw e;
@@ -805,7 +887,7 @@ async function claimRange(store, auth, now, browser = false) {
       mode: browser ? "browser" : "install",
       range_start_hex: start.toString(16), range_size_exp: rangeExp,
       range_size_keys: 2 ** rangeExp, nonce, expires_at: expires,
-      proof_targets_hash160: await hash160OfPrivkeys(proofKeys),
+      proof_targets_hash160: proofTargets,
       // proof_keys TIDAK pernah dikirim ke client.
     };
   }
