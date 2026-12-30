@@ -68,6 +68,13 @@ export const OFFICIAL_CLIENTS = {
   // assets/browser-worker.js, browser-gpu = file utama yang sama
   // (shader WGSL ada di dalamnya). Deploy Worker + kedua aset bersamaan;
   // ubah aset = perbarui hash di sini dulu.
+  "web-1.2": {
+    client_sha256: "6e59b9bef620db4e8860d1970f0d4858ef1a22892a692d7b2dd2ddf1baa7f656",
+    binary: {
+      "browser-js": "e9bac3cc4fbe324945c43926094dc91f59ed281b8952312365881f6900353eeb",
+      "browser-gpu": "6e59b9bef620db4e8860d1970f0d4858ef1a22892a692d7b2dd2ddf1baa7f656",
+    },
+  },
   "web-1.1": {
     client_sha256: "8bfb92226c5b28743e9554f07cccd848741339939d281bc594e3193358300367",
     binary: {
@@ -473,12 +480,17 @@ export function createMemoryStore() {
       const c = claims.get(id);
       return c && c.account_id === accountId ? { ...c } : null;
     },
+    async getClaimAny(id) {
+      const c = claims.get(id);
+      return c ? { ...c } : null;
+    },
     async getProofHashes(claimId) { return [...(proofs.get(claimId) || [])]; },
     async expireClaim(id) { const c = claims.get(id); if (c && c.status === "active") c.status = "expired"; },
     async completeClaim(id, accountId, keysCredited, now, rangesIncrement = 1) {
       const c = claims.get(id);
       if (!c || c.status !== "active" || c.credited) return false;
       c.status = "completed"; c.completed_at = now; c.credited = 1;
+      c.account_id = accountId; // klaim pindah ke akun yang dikredit
       const a = accounts.get(accountId);
       a.contribution_keys += keysCredited; a.ranges_completed += rangesIncrement;
       return true;
@@ -641,6 +653,9 @@ export function createD1Store(db) {
     async getClaim(id, accountId) {
       return one("SELECT * FROM claims WHERE id=? AND account_id=?", id, accountId);
     },
+    async getClaimAny(id) {
+      return one("SELECT * FROM claims WHERE id=?", id);
+    },
     async getProofHashes(claimId) {
       return (await all("SELECT proof_key_hash FROM claim_proofs WHERE claim_id=?", claimId))
         .map((r) => r.proof_key_hash);
@@ -653,8 +668,8 @@ export function createD1Store(db) {
       // jadi submit ganda/race tidak bisa mengkredit dua kali.
       const creditToken = bytesToHex(randomBytes(16));
       const res = await db.batch([
-        db.prepare(`UPDATE claims SET status='completed',completed_at=?,credited=1,credit_token=?
-          WHERE id=? AND status='active' AND credited=0`).bind(now, creditToken, id),
+        db.prepare(`UPDATE claims SET status='completed',completed_at=?,credited=1,credit_token=?,account_id=?
+          WHERE id=? AND status='active' AND credited=0`).bind(now, creditToken, accountId, id),
         db.prepare(`UPDATE accounts SET contribution_keys=contribution_keys+?,ranges_completed=ranges_completed+?
           WHERE id=? AND EXISTS(SELECT 1 FROM claims WHERE id=? AND credit_token=?)`)
           .bind(keysCredited, rangesIncrement, accountId, id, creditToken),
@@ -792,7 +807,16 @@ async function claimRange(store, auth, now, browser = false) {
 
 async function submitProof(store, auth, body, now, browserOnly = false) {
   const claimId = Number(body.claim_id || 0);
-  const claim = await store.getClaim(claimId, auth.account_id);
+  let claim = await store.getClaim(claimId, auth.account_id);
+  if (!claim && browserOnly) {
+    // Penyelamatan penyatuan histori: klaim mini browser yang dibuat
+    // mode token lama (akun token) lalu diselesaikan dari scan.php
+    // per alamat BTC. Proof tetap diverifikasi penuh di bawah; kredit
+    // masuk ke akun alamat yang submit, jadi progres HP/token lama
+    // menyatu ke alamat itu, bukan hilang "Klaim tidak ditemukan".
+    // Range install tidak ikut jalur ini (403 di bawah).
+    claim = await store.getClaimAny(claimId);
+  }
   if (!claim) throw new HttpError(422, "Klaim tidak ditemukan");
   if (browserOnly && !isBrowserChunk(claim.chunk_idx)) {
     throw new HttpError(403, "Jalur alamat BTC hanya untuk range mini browser");
