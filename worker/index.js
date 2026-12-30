@@ -14,6 +14,14 @@
 // - kontribusi dikredit per key terverifikasi (2^40 per range selesai);
 // - token worker bisa dicabut (revoked=1 -> auth gagal);
 // - temuan hanya ciphertext base64, plaintext tidak pernah diterima.
+// Identitas alamat BTC (scan.php): orang cukup tempel alamat BTC,
+// tanpa token/password. Akun dibuat otomatis per alamat valid, token
+// internal dibuat server (label web-address, hash saja, tidak pernah
+// dikirim ke browser). Kontribusi scan HP tercatat ke alamat itu;
+// STB/cloud yang daftar/token dengan alamat sama menyatu ke akun yang
+// sama (upsertAccount menggabungkan akun lama). Alamat BTC itu publik:
+// orang lain yang scan atas alamatmu hanya MENAMBAH kontribusimu,
+// hadiah tetap dibayar ke alamat itu, tidak bisa diambil orang lain.
 // Token yang sudah dibuat di website tetap bisa dipakai: website
 // menyinkronkan HASH token (bukan plaintext) ke /admin/sync-token,
 // atau operator men-seed hash dari MySQL sekali (lihat README-DEPLOY.md).
@@ -60,6 +68,13 @@ export const OFFICIAL_CLIENTS = {
   // assets/browser-worker.js, browser-gpu = file utama yang sama
   // (shader WGSL ada di dalamnya). Deploy Worker + kedua aset bersamaan;
   // ubah aset = perbarui hash di sini dulu.
+  "web-1.1": {
+    client_sha256: "8bfb92226c5b28743e9554f07cccd848741339939d281bc594e3193358300367",
+    binary: {
+      "browser-js": "e9bac3cc4fbe324945c43926094dc91f59ed281b8952312365881f6900353eeb",
+      "browser-gpu": "8bfb92226c5b28743e9554f07cccd848741339939d281bc594e3193358300367",
+    },
+  },
   "web-1.0": {
     client_sha256: "4fd78f620afeb62c7ffb6ffb02d8cc4535e0a3d06ab30d733b3d899ca4fe9c31",
     binary: {
@@ -112,6 +127,81 @@ function timingSafeEqual(a, b) {
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
+}
+// ---------- validasi alamat BTC (identitas scan.php) ----------
+// Base58Check (1.../3...) + Bech32/Bech32m (bc1q.../bc1p...) dengan
+// checksum sungguhan, bukan cuma pola. Balik alamat ternormalisasi
+// (bc1 huruf kecil) atau null bila tidak valid.
+export const TARGET_ADDRESS = "1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU";
+const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+function base58Decode(str) {
+  let n = 0n;
+  for (const ch of str) {
+    const i = B58.indexOf(ch);
+    if (i < 0) return null;
+    n = n * 58n + BigInt(i);
+  }
+  let hex = n.toString(16);
+  if (hex.length % 2) hex = "0" + hex;
+  const body = n === 0n ? new Uint8Array(0) : hexToBytes(hex);
+  let zeros = 0;
+  while (zeros < str.length && str[zeros] === "1") zeros++;
+  const out = new Uint8Array(zeros + body.length);
+  out.set(body, zeros);
+  return out;
+}
+const BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+function bech32Polymod(values) {
+  const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+  let chk = 1;
+  for (const v of values) {
+    const top = chk >>> 25;
+    chk = ((chk & 0x1ffffff) << 5) ^ v;
+    for (let i = 0; i < 5; i++) if ((top >>> i) & 1) chk ^= GEN[i];
+  }
+  return chk >>> 0;
+}
+export async function normalizeBtcAddress(raw) {
+  const a = String(raw || "").trim();
+  if (!a || a.length > 90) return null;
+  if (/^bc1/i.test(a)) {
+    const lower = a.toLowerCase();
+    if (a !== lower && a !== a.toUpperCase()) return null;
+    const data = lower.slice(3);
+    if (data.length < 6 || data.length > 71) return null;
+    const values = [];
+    for (const ch of data) {
+      const i = BECH32_CHARSET.indexOf(ch);
+      if (i < 0) return null;
+      values.push(i);
+    }
+    const hrpExpand = [98 >> 5, 99 >> 5, 0, 98 & 31, 99 & 31]; // hrp "bc"
+    const polymod = bech32Polymod([...hrpExpand, ...values]);
+    const witver = values[0];
+    if (witver === 0 ? polymod !== 1 : polymod !== 0x2bc830a3) return null;
+    if (witver > 16) return null;
+    let bits = 0, acc = 0, progLen = 0;
+    for (const v of values.slice(1, -6)) {
+      acc = (acc << 5) | v; bits += 5;
+      while (bits >= 8) { bits -= 8; progLen++; }
+    }
+    if (progLen < 2 || progLen > 40) return null;
+    if (witver === 0 && progLen !== 20 && progLen !== 32) return null;
+    if (witver === 1 && progLen !== 32) return null;
+    return lower;
+  }
+  if (/^[13]/.test(a)) {
+    if (a.length < 26 || a.length > 35) return null;
+    const decoded = base58Decode(a);
+    if (!decoded || decoded.length !== 25) return null;
+    if (decoded[0] !== 0x00 && decoded[0] !== 0x05) return null;
+    const payload = decoded.slice(0, 21), check = decoded.slice(21);
+    const h1 = new Uint8Array(await crypto.subtle.digest("SHA-256", payload));
+    const h2 = new Uint8Array(await crypto.subtle.digest("SHA-256", h1));
+    if (!timingSafeEqual(bytesToHex(check), bytesToHex(h2.slice(0, 4)))) return null;
+    return a;
+  }
+  return null;
 }
 export function maskAddress(a) {
   return a && a.length > 12 ? a.slice(0, 6) + "..." + a.slice(-4) : a;
@@ -255,6 +345,23 @@ export async function hash160OfPrivkey(k) {
   return (await hash160OfPrivkeys([k]))[0];
 }
 
+function historyShape(a, totalKeys, browserRanges, activeBrowserClaim) {
+  const pct = totalKeys ? a.contribution_keys / totalKeys * 100 : 0;
+  return {
+    btc_address_masked: maskAddress(a.btc_address),
+    is_operator: !!a.is_operator,
+    contribution_keys: a.contribution_keys,
+    ranges_completed: a.ranges_completed,
+    browser_ranges_completed: browserRanges,
+    contribution_percent: Math.round(pct * 10000) / 10000,
+    estimated_share_btc: Math.round(pct / 100 * 0.70 * 7.1 * 1e8) / 1e8,
+    operator_share_percent: OPERATOR_SHARE_PERCENT,
+    contributor_share_percent: 100 - OPERATOR_SHARE_PERCENT,
+    active_browser_claim: !!activeBrowserClaim,
+    created_at: a.created_at,
+  };
+}
+
 // ---------- store: D1 (produksi) & memory (uji lokal) ----------
 export function createMemoryStore() {
   const accounts = new Map(), tokens = new Map(), claims = new Map();
@@ -262,17 +369,68 @@ export function createMemoryStore() {
   let nextAccount = 1, nextToken = 1, nextClaim = 1, nextFound = 1;
   return {
     async upsertAccount({ id, btc_address, is_operator = 0, contribution_keys, ranges_completed }) {
-      let acc = id ? accounts.get(id) : [...accounts.values()].find((a) => a.btc_address === btc_address);
+      // Kunci penyatuan = alamat BTC. Bila akun alamat ini sudah ada
+      // (mis. dibuat scan HP) dan sinkronisasi website membawa id lain
+      // (mis. placeholder operator), gabungkan: kontribusi dijumlah,
+      // klaim/token/temuan pindah, akun lama dihapus. Histori menyatu.
+      const byAddr = [...accounts.values()].find((a) => a.btc_address === btc_address);
+      const byId = id ? accounts.get(id) : null;
+      if (byAddr && byId && byAddr.id !== byId.id) {
+        byAddr.contribution_keys += byId.contribution_keys;
+        byAddr.ranges_completed += byId.ranges_completed;
+        byAddr.is_operator = is_operator ? 1 : byAddr.is_operator;
+        for (const c of claims.values()) if (c.account_id === byId.id) c.account_id = byAddr.id;
+        for (const t of tokens.values()) if (t.account_id === byId.id) t.account_id = byAddr.id;
+        for (const f of found) if (f.account_id === byId.id) f.account_id = byAddr.id;
+        accounts.delete(byId.id);
+        return byAddr;
+      }
+      if (byAddr) { byAddr.is_operator = is_operator ? 1 : 0; return byAddr; }
+      if (byId) {
+        byId.btc_address = btc_address; byId.is_operator = is_operator ? 1 : 0;
+        return byId;
+      }
+      const acc = { id: id || nextAccount, btc_address, is_operator: is_operator ? 1 : 0,
+        contribution_keys: contribution_keys || 0, ranges_completed: ranges_completed || 0,
+        created_at: Math.floor(Date.now() / 1000) };
+      accounts.set(acc.id, acc);
+      nextAccount = Math.max(nextAccount, acc.id + 1);
+      return acc;
+    },
+    async getOrCreateAddressAccount(btc_address) {
+      // Akun otomatis per alamat (scan.php). TIDAK menyentuh is_operator
+      // maupun kontribusi akun yang sudah ada.
+      let acc = [...accounts.values()].find((a) => a.btc_address === btc_address);
       if (!acc) {
-        acc = { id: id || nextAccount, btc_address, is_operator: is_operator ? 1 : 0,
-          contribution_keys: contribution_keys || 0, ranges_completed: ranges_completed || 0,
+        acc = { id: nextAccount++, btc_address, is_operator: 0,
+          contribution_keys: 0, ranges_completed: 0,
           created_at: Math.floor(Date.now() / 1000) };
         accounts.set(acc.id, acc);
-        nextAccount = Math.max(nextAccount, acc.id + 1);
-      } else {
-        acc.btc_address = btc_address; acc.is_operator = is_operator ? 1 : 0;
       }
       return acc;
+    },
+    async webToken(accountId) {
+      // Token internal browser: dibuat server, hash saja disimpan,
+      // plaintext tidak pernah dikirim ke browser/pengguna.
+      let t = [...tokens.values()].find((x) =>
+        x.account_id === accountId && x.label === "web-address" && !x.revoked);
+      if (!t) {
+        t = { id: nextToken++, account_id: accountId,
+          token_hash: bytesToHex(randomBytes(32)), label: "web-address",
+          revoked: 0, last_seen_at: null, reported_speed: 0,
+          created_at: Math.floor(Date.now() / 1000) };
+        tokens.set(t.id, t);
+      }
+      return t;
+    },
+    async accountHistory(btc_address, now) {
+      const a = [...accounts.values()].find((x) => x.btc_address === btc_address);
+      if (!a) return null;
+      const total = [...accounts.values()].reduce((s2, x) => s2 + x.contribution_keys, 0);
+      const mine = [...claims.values()].filter((c) => c.account_id === a.id);
+      return historyShape(a, total,
+        mine.filter((c) => c.status === "completed" && isBrowserChunk(c.chunk_idx)).length,
+        mine.some((c) => c.status === "active" && c.expires_at > now && isBrowserChunk(c.chunk_idx)));
     },
     async upsertToken({ account_id, token_hash, label = "", revoked = 0 }) {
       let t = [...tokens.values()].find((x) => x.token_hash === token_hash);
@@ -376,16 +534,71 @@ export function createD1Store(db) {
   const nowSec = () => Math.floor(Date.now() / 1000);
   return {
     async upsertAccount({ id, btc_address, is_operator = 0, contribution_keys = 0, ranges_completed = 0 }) {
+      // Penyatuan per alamat BTC (lihat memory store): akun alamat yang
+      // sudah ada menang; akun id lain digabung ke dalamnya.
+      const byAddr = await one("SELECT * FROM accounts WHERE btc_address=?", btc_address);
+      const byId = id ? await one("SELECT * FROM accounts WHERE id=?", id) : null;
+      if (byAddr && byId && byAddr.id !== byId.id) {
+        await db.batch([
+          db.prepare(`UPDATE accounts SET contribution_keys=contribution_keys+?,
+            ranges_completed=ranges_completed+?, is_operator=? WHERE id=?`)
+            .bind(byId.contribution_keys, byId.ranges_completed,
+              is_operator ? 1 : byAddr.is_operator, byAddr.id),
+          db.prepare("UPDATE claims SET account_id=? WHERE account_id=?").bind(byAddr.id, byId.id),
+          db.prepare("UPDATE worker_tokens SET account_id=? WHERE account_id=?").bind(byAddr.id, byId.id),
+          db.prepare("UPDATE found_reports SET account_id=? WHERE account_id=?").bind(byAddr.id, byId.id),
+          db.prepare("DELETE FROM accounts WHERE id=?").bind(byId.id),
+        ]);
+        return one("SELECT * FROM accounts WHERE id=?", byAddr.id);
+      }
+      if (byAddr) {
+        await run("UPDATE accounts SET is_operator=? WHERE id=?",
+          is_operator ? 1 : 0, byAddr.id);
+        return one("SELECT * FROM accounts WHERE id=?", byAddr.id);
+      }
+      if (byId) {
+        await run("UPDATE accounts SET btc_address=?,is_operator=? WHERE id=?",
+          btc_address, is_operator ? 1 : 0, byId.id);
+        return one("SELECT * FROM accounts WHERE id=?", byId.id);
+      }
       if (id) {
         await run(`INSERT INTO accounts(id,btc_address,is_operator,contribution_keys,ranges_completed,created_at)
-          VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET btc_address=excluded.btc_address,is_operator=excluded.is_operator`,
-          id, btc_address, is_operator ? 1 : 0, contribution_keys, ranges_completed, nowSec());
+          VALUES(?,?,?,?,?,?)`, id, btc_address, is_operator ? 1 : 0,
+          contribution_keys, ranges_completed, nowSec());
         return one("SELECT * FROM accounts WHERE id=?", id);
       }
       await run(`INSERT INTO accounts(btc_address,is_operator,contribution_keys,ranges_completed,created_at)
-        VALUES(?,?,?,?,?) ON CONFLICT(btc_address) DO UPDATE SET is_operator=excluded.is_operator`,
+        VALUES(?,?,?,?,?) ON CONFLICT(btc_address) DO NOTHING`,
         btc_address, is_operator ? 1 : 0, contribution_keys, ranges_completed, nowSec());
       return one("SELECT * FROM accounts WHERE btc_address=?", btc_address);
+    },
+    async getOrCreateAddressAccount(btc_address) {
+      await run(`INSERT INTO accounts(btc_address,is_operator,contribution_keys,ranges_completed,created_at)
+        VALUES(?,0,0,0,?) ON CONFLICT(btc_address) DO NOTHING`, btc_address, nowSec());
+      return one("SELECT * FROM accounts WHERE btc_address=?", btc_address);
+    },
+    async webToken(accountId) {
+      let t = await one(`SELECT * FROM worker_tokens
+        WHERE account_id=? AND label='web-address' AND revoked=0 ORDER BY id LIMIT 1`, accountId);
+      if (!t) {
+        await run(`INSERT INTO worker_tokens(account_id,token_hash,label,revoked,created_at)
+          VALUES(?,?,'web-address',0,?)`,
+          accountId, bytesToHex(randomBytes(32)), nowSec());
+        t = await one(`SELECT * FROM worker_tokens
+          WHERE account_id=? AND label='web-address' AND revoked=0 ORDER BY id LIMIT 1`, accountId);
+      }
+      return t;
+    },
+    async accountHistory(btc_address, now) {
+      const a = await one("SELECT * FROM accounts WHERE btc_address=?", btc_address);
+      if (!a) return null;
+      const total = (await one("SELECT COALESCE(SUM(contribution_keys),0) AS n FROM accounts")).n;
+      const mini = (await one(`SELECT COUNT(*) AS n FROM claims
+        WHERE account_id=? AND status='completed' AND chunk_idx>=${BROWSER_CHUNK_OFFSET}`, a.id)).n;
+      const active = (await one(`SELECT COUNT(*) AS n FROM claims
+        WHERE account_id=? AND status='active' AND expires_at>? AND chunk_idx>=${BROWSER_CHUNK_OFFSET}`,
+        a.id, now)).n;
+      return historyShape(a, total, mini, active > 0);
     },
     async upsertToken({ account_id, token_hash, label = "", revoked = 0 }) {
       await run(`INSERT INTO worker_tokens(account_id,token_hash,label,revoked,created_at) VALUES(?,?,?,?,?)
@@ -577,10 +790,13 @@ async function claimRange(store, auth, now, browser = false) {
   throw new HttpError(409, "Tidak menemukan range bebas, coba lagi");
 }
 
-async function submitProof(store, auth, body, now) {
+async function submitProof(store, auth, body, now, browserOnly = false) {
   const claimId = Number(body.claim_id || 0);
   const claim = await store.getClaim(claimId, auth.account_id);
   if (!claim) throw new HttpError(422, "Klaim tidak ditemukan");
+  if (browserOnly && !isBrowserChunk(claim.chunk_idx)) {
+    throw new HttpError(403, "Jalur alamat BTC hanya untuk range mini browser");
+  }
   if (claim.status !== "active") throw new HttpError(422, "Klaim sudah tidak aktif");
   if (claim.expires_at <= now) {
     await store.expireClaim(claimId);
@@ -751,6 +967,73 @@ async function handleInner(request, env, storeOverride, ctx) {
         const detail = await store.accountDetail(Number(url.searchParams.get("account_id") || 0));
         return detail ? json({ ok: true, account: detail })
           : json({ error: "Akun tidak ditemukan" }, 404);
+      }
+      return json({ error: "Tidak ditemukan" }, 404);
+    }
+
+    // --- API scan browser per alamat BTC (scan.php, tanpa token) ---
+    // Alamat valid = identitas. Akun dibuat otomatis, token internal
+    // server. Orang lain scan atas alamatmu hanya menambah
+    // kontribusimu; hadiah dibayar ke alamat itu. Jalur ini hanya bisa
+    // klaim range mini browser, tidak bisa klaim range install,
+    // mengubah alamat, atau mencabut token pemilik.
+    if (path.startsWith("/api/browser/")) {
+      if (request.method !== "POST") return json({ error: "Method tidak didukung" }, 405);
+      const body = await request.json().catch(() => ({}));
+      const address = await normalizeBtcAddress(body.btc_address);
+      if (!address) return json({ error: "Alamat BTC tidak valid, periksa lagi tempelannya" }, 422);
+      if (address === TARGET_ADDRESS) {
+        return json({ error: "Itu alamat puzzle, pakai alamat wallet kamu sendiri (menu Receive/Terima)" }, 422);
+      }
+      const ip = request.headers.get("CF-Connecting-IP") ||
+        (request.headers.get("X-Forwarded-For") || "").split(",")[0].trim() || "unknown";
+      if (!rateOk("browser:" + ip + ":" + address, now)) {
+        return json({ error: "Terlalu banyak permintaan, coba lagi sebentar" }, 429);
+      }
+      if (path === "/api/browser/history") {
+        const hist = await store.accountHistory(address, now);
+        return json({ ok: true, exists: !!hist, history: hist || {
+          btc_address_masked: maskAddress(address), is_operator: false,
+          contribution_keys: 0, ranges_completed: 0, browser_ranges_completed: 0,
+          contribution_percent: 0, estimated_share_btc: 0,
+          operator_share_percent: OPERATOR_SHARE_PERCENT,
+          contributor_share_percent: 100 - OPERATOR_SHARE_PERCENT,
+          active_browser_claim: false, created_at: null } });
+      }
+      if ((path === "/api/browser/claim" || path === "/api/browser/heartbeat") &&
+          !officialClientOk(body)) {
+        return json({ error: "Client tidak dikenal: muat ulang halaman scan resmi (sidik jari tidak cocok)" }, 403);
+      }
+      if (path === "/api/browser/claim" &&
+          !String(body.client_version || "").startsWith("web-")) {
+        return json({ error: "Mode klaim tidak cocok dengan client" }, 403);
+      }
+      const acc = await store.getOrCreateAddressAccount(address);
+      const tok = await store.webToken(acc.id);
+      const auth = { token_id: tok.id, account_id: acc.id,
+                     btc_address: address, is_operator: acc.is_operator };
+      if (path === "/api/browser/claim") {
+        return json({ ok: true, claim: await claimRange(store, auth, now, true),
+                      history: await store.accountHistory(address, now) });
+      }
+      if (path === "/api/browser/submit") {
+        const res = await submitProof(store, auth, body, now, true);
+        return json({ ok: true, ...res,
+                      history: await store.accountHistory(address, now) });
+      }
+      if (path === "/api/browser/heartbeat") {
+        await store.heartbeat(auth.token_id, Number(body.speed || 0), now);
+        return json({ ok: true });
+      }
+      if (path === "/api/browser/found") {
+        const ciphertext = String(body.ciphertext || "");
+        let rawLen = -1;
+        try { rawLen = atob(ciphertext).length; } catch { rawLen = -1; }
+        if (rawLen < 32 || rawLen > 65536) return json({ error: "Ciphertext tidak valid" }, 422);
+        const reportId = await store.insertFound(
+          auth.account_id, body.claim_id ? Number(body.claim_id) : null, ciphertext, now);
+        notifyLater(env, ctx, "🚨 Laporan temuan terenkripsi masuk ke pool BTC Puzzle CPU (report #" + reportId + ", scan browser). Periksa segera, jangan broadcast publik.");
+        return json({ ok: true, report_id: reportId });
       }
       return json({ error: "Tidak ditemukan" }, 404);
     }
