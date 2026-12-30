@@ -481,6 +481,18 @@ function claimShape(c, machines, now) {
       : Math.round(done / size * 100 * 100) / 100,
     progress_updated_at: updated };
 }
+// Urutan klaim akun: klaim aktif yang belum kedaluwarsa SELALU duluan
+// (terbaru dulu di dalam kelompoknya), baru riwayat selesai/kedaluwarsa.
+// Tanpa ini klaim install aktif lama (mis. #1) terdorong keluar daftar
+// 20 klaim terbaru oleh puluhan klaim browser selesai, sehingga proof
+// 3/6-nya tidak kelihatan di Akun Saya.
+function isLiveActiveClaim(c, now) {
+  return c.status === "active" && c.expires_at > now;
+}
+function sortClaimsActiveFirst(claims, now) {
+  return [...claims].sort((x, y) =>
+    isLiveActiveClaim(y, now) - isLiveActiveClaim(x, now) || y.id - x.id);
+}
 function accountShape(a, tokens, claims, machines, now) {
   const ms = [...machines].sort((x, y) =>
     (y.last_seen_at >= now - MACHINE_ONLINE_SEC) -
@@ -493,7 +505,8 @@ function accountShape(a, tokens, claims, machines, now) {
     machines: ms.slice(0, 50).map((m) => machineShape(m, now)),
     tokens: tokens.map((t) => ({ id: t.id, label: t.label, revoked: !!t.revoked,
       last_seen_at: t.last_seen_at, reported_speed: t.reported_speed })),
-    claims: claims.map((c) => claimShape(c, ms, now)) };
+    claims: sortClaimsActiveFirst(claims, now)
+      .map((c) => claimShape(c, ms, now)) };
 }
 
 // ---------- store: D1 (produksi) & memory (uji lokal) ----------
@@ -696,10 +709,14 @@ export function createMemoryStore() {
     async accountDetail(accountId, now = Math.floor(Date.now() / 1000)) {
       const a = accounts.get(accountId);
       if (!a) return null;
+      // Semua klaim aktif + 20 riwayat terbaru: klaim aktif tidak boleh
+      // hilang hanya karena riwayat selesai sudah lebih dari 20.
+      const sorted = sortClaimsActiveFirst(
+        [...claims.values()].filter((c) => c.account_id === accountId), now);
       return accountShape(a,
         [...tokens.values()].filter((t) => t.account_id === accountId),
-        [...claims.values()].filter((c) => c.account_id === accountId)
-          .sort((x, y) => y.id - x.id).slice(0, 20),
+        [...sorted.filter((c) => isLiveActiveClaim(c, now)),
+          ...sorted.filter((c) => !isLiveActiveClaim(c, now)).slice(0, 20)],
         [...machines.values()].filter((m) => m.account_id === accountId), now);
     },
   };
@@ -980,8 +997,17 @@ export function createD1Store(db) {
       await ensureMachinesTable(db);
       const tokens = await all(`SELECT id,label,revoked,last_seen_at,reported_speed
         FROM worker_tokens WHERE account_id=? ORDER BY id DESC`, accountId);
-      const claims = await all(`SELECT id,status,chunk_idx,claimed_at,expires_at,completed_at
-        FROM claims WHERE account_id=? ORDER BY id DESC LIMIT 20`, accountId);
+      // Semua klaim aktif + 20 riwayat terbaru (dua query ringan khusus
+      // halaman akun): klaim aktif lama tidak terdorong keluar LIMIT 20
+      // oleh riwayat browser selesai yang panjang.
+      const claimCols = "id,status,chunk_idx,claimed_at,expires_at,completed_at";
+      const activeClaims = await all(`SELECT ${claimCols} FROM claims
+        WHERE account_id=? AND status='active' AND expires_at>?
+        ORDER BY id DESC`, accountId, now);
+      const historyClaims = await all(`SELECT ${claimCols} FROM claims
+        WHERE account_id=? AND NOT (status='active' AND expires_at>?)
+        ORDER BY id DESC LIMIT 20`, accountId, now);
+      const claims = [...activeClaims, ...historyClaims];
       const machines = await all(`SELECT name,kind,client_version,last_seen_at,
         reported_speed,claim_id,proof_found,keys_done
         FROM machines WHERE account_id=? ORDER BY last_seen_at DESC LIMIT 200`,
