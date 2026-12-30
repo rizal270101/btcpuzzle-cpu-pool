@@ -68,6 +68,13 @@ export const OFFICIAL_CLIENTS = {
   // assets/browser-worker.js, browser-gpu = file utama yang sama
   // (shader WGSL ada di dalamnya). Deploy Worker + kedua aset bersamaan;
   // ubah aset = perbarui hash di sini dulu.
+  "web-1.3": {
+    client_sha256: "6c925763a26c00794a42f5fe3a90bf0b639e1b9a833311597da011366da68a47",
+    binary: {
+      "browser-js": "03f1922aff278bca048dd2992c0688e065aea2ef58a4c2ed52a792178dd796bd",
+      "browser-gpu": "6c925763a26c00794a42f5fe3a90bf0b639e1b9a833311597da011366da68a47",
+    },
+  },
   "web-1.2": {
     client_sha256: "6e59b9bef620db4e8860d1970f0d4858ef1a22892a692d7b2dd2ddf1baa7f656",
     binary: {
