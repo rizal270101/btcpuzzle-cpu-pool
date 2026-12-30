@@ -39,6 +39,7 @@ export const OFFICIAL_CLIENTS = {
       "cscan-x86_64": "126b28ac4cfa32c73980be895687b11e8db50961dcbcea858ad13574c7310324",
       "cscan-x86_64-avx512": "7b838bd203e709d4e2b1c6010ac9bf2e31b053c872ed0cde3d0615acbfdd0332",
       "cscan-x86_64-avx512-noifma": "c4b5b025d8c76ccd5f37b913ecbd84dba937cbd5ce946b7a60413b62b890c4da",
+      "cscan-aarch64": "2b535f916124567ac59f281d6a5e1613dd5e9d41c33d98d514865157fcb78539",
       "python-fallback": "ea5fd89f13292cfa41d0a03d40efd90df6fbe269dbc8f505d8f5333a530eff22",
     },
   },
@@ -321,7 +322,8 @@ export function createMemoryStore() {
           .sort((a, b) => b.contribution_keys - a.contribution_keys).slice(0, 20)
           .map((a) => ({ address: maskAddress(a.btc_address), operator: !!a.is_operator,
             ranges_completed: a.ranges_completed,
-            contribution_percent: keys ? Math.round(a.contribution_keys / keys * 100 * 10000) / 10000 : 0 })),
+            contribution_percent: keys ? Math.round(a.contribution_keys / keys * 100 * 10000) / 10000 : 0,
+            estimated_share_btc: keys ? Math.round(a.contribution_keys / keys * 0.70 * 7.1 * 1e8) / 1e8 : 0 })),
       };
     },
     async accountDetail(accountId) {
@@ -441,7 +443,8 @@ export function createD1Store(db) {
         pool_speed: online.speed, accounts,
         top: topRows.map((a) => ({ address: maskAddress(a.btc_address), operator: !!a.is_operator,
           ranges_completed: a.ranges_completed,
-          contribution_percent: Math.round(a.contribution_keys / keys * 100 * 10000) / 10000 })) };
+          contribution_percent: Math.round(a.contribution_keys / keys * 100 * 10000) / 10000,
+          estimated_share_btc: Math.round(a.contribution_keys / keys * 0.70 * 7.1 * 1e8) / 1e8 })) };
     },
     async accountDetail(accountId) {
       const a = await one("SELECT * FROM accounts WHERE id=?", accountId);
@@ -574,6 +577,30 @@ async function publicStats(store, now) {
   };
 }
 
+// ---------- notifikasi Telegram (opsional) ----------
+// Aktif hanya bila secret TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID dipasang
+// di Worker. Token tidak pernah masuk log/respons. Gagal kirim diam saja.
+export async function notifyTelegram(env, text, fetchFn) {
+  const token = env && env.TELEGRAM_BOT_TOKEN;
+  const chatId = env && env.TELEGRAM_CHAT_ID;
+  if (!token || !chatId) return false;
+  try {
+    const r = await (fetchFn || fetch)(
+      "https://api.telegram.org/bot" + token + "/sendMessage", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: chatId, text }),
+      });
+    const d = await r.json().catch(() => ({}));
+    return !!d.ok;
+  } catch { return false; }
+}
+function notifyLater(env, ctx, text) {
+  const job = notifyTelegram(env, text).catch(() => false);
+  if (ctx && ctx.waitUntil) ctx.waitUntil(job);
+  return job;
+}
+
 // ---------- HTTP ----------
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -593,7 +620,7 @@ function rateOk(key, now) {
   return hits <= 120;
 }
 
-export async function handleRequest(request, env, storeOverride) {
+export async function handleRequest(request, env, storeOverride, ctx) {
   const store = storeOverride || (env && env.DB ? createD1Store(env.DB) : createMemoryStore());
   const url = new URL(request.url);
   const path = url.pathname.replace(/\.php$/, "").replace(/\/$/, "") || "/";
@@ -662,7 +689,11 @@ export async function handleRequest(request, env, storeOverride) {
       return json({ error: "Client tidak dikenal: pakai client resmi terbaru dari website (sidik jari binary tidak cocok)" }, 403);
     }
     if (path === "/api/claim") return json({ ok: true, claim: await claimRange(store, auth, now) });
-    if (path === "/api/submit") return json({ ok: true, ...(await submitProof(store, auth, body, now)) });
+    if (path === "/api/submit") {
+      const res = await submitProof(store, auth, body, now);
+      notifyLater(env, ctx, "✅ Range selesai terverifikasi di pool BTC Puzzle CPU (klaim #" + res.claim_id + ").");
+      return json({ ok: true, ...res });
+    }
     if (path === "/api/heartbeat") {
       await store.heartbeat(auth.token_id, Number(body.speed || 0), now);
       return json({ ok: true });
@@ -674,6 +705,7 @@ export async function handleRequest(request, env, storeOverride) {
       if (rawLen < 32 || rawLen > 65536) return json({ error: "Ciphertext tidak valid" }, 422);
       const reportId = await store.insertFound(
         auth.account_id, body.claim_id ? Number(body.claim_id) : null, ciphertext, now);
+      notifyLater(env, ctx, "🚨 Laporan temuan terenkripsi masuk ke pool BTC Puzzle CPU (report #" + reportId + "). Periksa segera, jangan broadcast publik.");
       return json({ ok: true, report_id: reportId });
     }
     return json({ error: "Tidak ditemukan" }, 404);
@@ -684,5 +716,5 @@ export async function handleRequest(request, env, storeOverride) {
 }
 
 export default {
-  fetch(request, env) { return handleRequest(request, env); },
+  fetch(request, env, ctx) { return handleRequest(request, env, undefined, ctx); },
 };
