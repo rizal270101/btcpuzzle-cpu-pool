@@ -1,0 +1,13 @@
+name = "btcpuzzle-pool-api"
+main = "index.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+routes = [{ pattern = "api.btcpuzzle-cpu.my.id", custom_domain = true }]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "btcpuzzle-pool"
+database_id = "6723d43b-7066-41d3-b5f1-206c1f81b06f"
+
+# ADMIN_SECRET adalah Secret resmi Cloudflare (Settings > Variables and Secrets),
+# JANGAN pernah ditulis di file ini / repo publik.
