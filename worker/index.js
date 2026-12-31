@@ -34,7 +34,17 @@ export const RANGE_SIZE_EXP = 40;
 export const PROOF_COUNT = 6;
 export const CLAIM_EXPIRY_DAYS = 14;
 export const MAX_ACTIVE_CLAIMS = 3;
-export const OPERATOR_SHARE_PERCENT = 30; // 30% operator / 70% kontributor (keputusan Hai 30 Des 2026)
+export const OPERATOR_SHARE_PERCENT = 30;
+// Rotasi ADMIN_SECRET pola hash (31 Des 2026): kode Worker hanya menyimpan
+// SHA256 secret admin baru, jadi aman ikut repo publik dan tidak ada nilai
+// yang perlu disalin manual ke Cloudflare. Plaintext-nya hanya ada di
+// hosting lib/admin_secret.php (izin 600, ditolak .htaccess) dan dikirim
+// website lewat header X-Admin-Secret seperti biasa. env.ADMIN_SECRET lama
+// masih diterima sebagai fallback SELAMA transisi; sesudah secret baru
+// terverifikasi jalan, fallback itu wajib dicabut (hapus Variable di
+// Cloudflare + blok [vars] di wrangler.toml, atau hapus cabang fallback
+// ini) supaya nilai lama yang pernah terekspos benar-benar mati.
+export const ADMIN_SECRET_SHA256 = "77f635d190f928e143354042a302e4312c90152d1e7d808add0a412b4b15895f"; // 30% operator / 70% kontributor (keputusan Hai 30 Des 2026)
 // Scan dari Browser: klaim mini 2^22 key dari partisi khusus di ujung
 // rentang (chunk normal teratas dicadangkan), supaya tidak tumpang tindih
 // dengan range normal 2^40 dan tidak mengunci range besar untuk kerja
@@ -1349,11 +1359,15 @@ async function handleInner(request, env, storeOverride, ctx) {
 
     // --- admin (sinkronisasi dari website PHP / operator) ---
     if (path.startsWith("/admin/")) {
-      const secret = env && env.ADMIN_SECRET;
-      if (!secret) return json({ error: "ADMIN_SECRET belum dipasang" }, 503);
       const given = request.headers.get("X-Admin-Secret") || "";
-      const [a, b] = await Promise.all([sha256Hex(given), sha256Hex(secret)]);
-      if (!timingSafeEqual(a, b)) return json({ error: "Tidak berwenang" }, 401);
+      const givenHash = await sha256Hex(given);
+      // env.ADMIN_SECRET_SHA256 hanya override uji/operator; bawaan hash tertanam.
+      const expectedHash = String((env && env.ADMIN_SECRET_SHA256) || ADMIN_SECRET_SHA256).toLowerCase();
+      let okAdmin = /^[0-9a-f]{64}$/.test(expectedHash) && timingSafeEqual(givenHash, expectedHash);
+      if (!okAdmin && env && env.ADMIN_SECRET) {
+        okAdmin = timingSafeEqual(givenHash, await sha256Hex(env.ADMIN_SECRET));
+      }
+      if (!okAdmin) return json({ error: "Tidak berwenang" }, 401);
       if (path === "/admin/sync-token" && request.method === "POST") {
         const body = await request.json().catch(() => ({}));
         const tokenHash = String(body.token_hash || "").toLowerCase();
