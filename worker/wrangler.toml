@@ -9,5 +9,5 @@ binding = "DB"
 database_name = "btcpuzzle-pool"
 database_id = "6723d43b-7066-41d3-b5f1-206c1f81b06f"
 
-[vars]
-ADMIN_SECRET = "682dc2071d4195d633c9989182dfc4203b8e2243b1c6b759"
+# ADMIN_SECRET adalah Secret resmi Cloudflare (Settings > Variables and Secrets),
+# JANGAN pernah ditulis di file ini / repo publik.
