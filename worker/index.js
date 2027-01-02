@@ -76,6 +76,16 @@ export const OFFICIAL_CLIENTS = {
       "python-fallback": "eb4c8ced0ed9ca25d62a3dc2fc3c27192950dd65cc0dbaecdcd6c2ae23883ad5",
     },
   },
+  // web-1.8: CPU Scan Browser jalur WebAssembly (browser-wasm.wasm,
+  // ±4,5x JS BigInt terukur) + uji mandiri, fallback JS tetap ada.
+  "web-1.8": {
+    client_sha256: "680d894751510add551462757cb99f02ce4207b27d4e3be1c233521be7d12ae9",
+    binary: {
+      "browser-wasm": "9fc1b391535adf6c73cbeda0813f50c2f65dc22a26dab4ec31327bf248698ce3",
+      "browser-js": "3367d5544c814c22b80d23d2f94fe54dcd4aa1432a50fb4fb84a69498468f7a9",
+      "browser-gpu": "680d894751510add551462757cb99f02ce4207b27d4e3be1c233521be7d12ae9",
+    },
+  },
   "web-1.7": {
     client_sha256: "5537979a958ec7c5a91044d0d01967fae054187ea0c272e74e8e8910d0f17f76",
     binary: {
